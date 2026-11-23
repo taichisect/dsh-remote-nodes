@@ -1,0 +1,35 @@
+# Local secrets / generated toolchains
+.env
+.env.*
+!.env.example
+.tools/
+.tmp/
+.secrets/
+.local/
+
+# Build outputs and evidence
+build/
+artifacts/
+dist/
+*.exe
+*.crx
+*.tgz
+*.zip
+
+# Node
+node_modules/
+**/node_modules/
+npm-debug.log*
+.npm-cache/
+.npm-logs/
+
+# .NET
+**/bin/
+**/obj/
+*.user
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

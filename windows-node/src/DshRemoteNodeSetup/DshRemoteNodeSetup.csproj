@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>DshRemoteNodeSetup</AssemblyName>
+    <RootNamespace>DshRemoteNodeSetup</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>DSH Remote Node</Product>
+    <AssemblyTitle>DSH Remote Node 安装程序</AssemblyTitle>
+    <Company>DSH Remote Nodes</Company>
+    <Description>DSH Remote Node installer</Description>
+    <Copyright>DSH Remote Nodes</Copyright>
+    <SatelliteResourceLanguages>en;zh-Hans</SatelliteResourceLanguages>
+    <NoWarn>CA1416</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!-- Absolute path to the published single-file node app; passed by the build
+         script (-p:AppExePath=<abs path>) and embedded as an EmbeddedResource. -->
+    <AppExePath Condition="'$(AppExePath)' == ''">$(MSBuildThisFileDirectory)../../DshRemoteNode/bin/Release/net10.0-windows/win-x64/publish/DshRemoteNode.exe</AppExePath>
+    <!-- The Chrome extension is delivered as a separate zip next to the
+         installer (attach-oriented browser capability); it is not installed into
+         Program Files. Any -p:ChromeExtensionDir passed by an older build script
+         is ignored. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="$(AppExePath)" LogicalName="payload/DshRemoteNode.exe" Condition="Exists('$(AppExePath)')" />
+    <EmbeddedResource Include="Payload/README.txt" LogicalName="payload/README.txt" />
+    <EmbeddedResource Include="Payload/LICENSE.txt" LogicalName="payload/LICENSE.txt" />
+  </ItemGroup>
+
+</Project>

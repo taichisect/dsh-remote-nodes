@@ -1,0 +1,13 @@
+{
+  "name": "dsh-browser-bridge-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH Remote Node Chrome MV3 extension. package.json exists only for test/scripts tooling; the extension itself needs no build step.",
+  "scripts": {
+    "check": "bash test/check-syntax.sh",
+    "test": "node --test test/unit/",
+    "icons": "node scripts/make-icons.mjs"
+  },
+  "license": "MIT"
+}

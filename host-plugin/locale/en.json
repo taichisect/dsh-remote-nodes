@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Remote nodes",
+    "description": "Pair Windows computers with this DSH instance over one outbound WebSocket and give the agent shell, filesystem, Chrome browser and desktop tools on each node.",
+    "detail": "docs/DETAIL.md"
+  }
+}

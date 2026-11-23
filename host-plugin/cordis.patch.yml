@@ -1,0 +1,5 @@
+# dsh-remote-nodes bundle patch: one Host row owning the reverse-node channel,
+# node registry and the remote_* Agent tools.
+- insert:
+    - id: remote-nodes
+      name: 'dsh-remote-nodes'

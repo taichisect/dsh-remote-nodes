@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Browser Bridge 选项</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f5f7fb;
+        --card: #ffffff;
+        --text: #1c2333;
+        --muted: #63708a;
+        --border: #d9deea;
+        --accent: #1f6feb;
+        --ok: #1a7f37;
+        --warn: #9a6700;
+        --err: #cf222e;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #12151c;
+          --card: #1b202b;
+          --text: #e6e9f0;
+          --muted: #9aa5ba;
+          --border: #2c3444;
+          --accent: #4c8dff;
+          --ok: #3fb950;
+          --warn: #d29922;
+          --err: #f85149;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 28px 18px 48px;
+        font: 14px/1.6 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+      }
+      main { max-width: 720px; margin: 0 auto; }
+      h1 { font-size: 20px; margin: 0 0 4px; }
+      .sub { color: var(--muted); margin: 0 0 20px; }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 18px 20px;
+        margin-bottom: 16px;
+      }
+      .card h2 { font-size: 15px; margin: 0 0 12px; }
+      .row { display: flex; gap: 16px; flex-wrap: wrap; }
+      .row > label { flex: 1 1 160px; min-width: 130px; }
+      label { display: block; font-weight: 600; margin-bottom: 6px; }
+      input[type="text"], input[type="password"], input[type="number"] {
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+      }
+      input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+      .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+      button {
+        padding: 8px 16px;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font: inherit;
+        cursor: pointer;
+      }
+      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      button:disabled { opacity: 0.55; cursor: default; }
+      .status-grid { display: grid; grid-template-columns: 130px 1fr; gap: 6px 14px; }
+      .status-grid dt { color: var(--muted); }
+      .status-grid dd { margin: 0; word-break: break-all; }
+      .pill {
+        display: inline-block;
+        padding: 1px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        border: 1px solid currentColor;
+      }
+      .pill.ok { color: var(--ok); }
+      .pill.warn { color: var(--warn); }
+      .pill.err { color: var(--err); }
+      .hint { color: var(--muted); font-size: 12.5px; margin: 8px 0 0; }
+      .message { min-height: 22px; margin-top: 12px; font-weight: 600; }
+      .message.ok { color: var(--ok); }
+      .message.err { color: var(--err); }
+      code { background: var(--bg); padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); }
+      .check { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-weight: 400; }
+      .check input { width: auto; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>DSH Browser Bridge</h1>
+      <p class="sub">把本浏览器接入本机 Windows「DSH Remote Node」应用的本地桥接服务。扩展只连接本机回环地址，不会启动或控制节点应用。</p>
+
+      <section class="card">
+        <h2>连接状态</h2>
+        <dl class="status-grid">
+          <dt>状态</dt>
+          <dd><span id="state-pill" class="pill warn">读取中…</span> <span id="state-detail"></span></dd>
+          <dt>桥接地址</dt>
+          <dd id="bridge-url">—</dd>
+          <dt>浏览器 ID</dt>
+          <dd><code id="browser-id">—</code></dd>
+          <dt>扩展版本</dt>
+          <dd id="ext-version">—</dd>
+          <dt>配置来源</dt>
+          <dd id="config-source">—</dd>
+          <dt>最近错误</dt>
+          <dd id="last-error">—</dd>
+        </dl>
+      </section>
+
+      <section class="card">
+        <h2>桥接设置</h2>
+        <div class="row">
+          <label>主机
+            <input id="host" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1" />
+          </label>
+          <label>端口
+            <input id="port" type="number" min="1" max="65535" step="1" placeholder="47831" />
+          </label>
+        </div>
+        <div style="margin-top: 14px">
+          <label>访问令牌
+            <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="从节点应用「设置」窗口复制" />
+          </label>
+          <label class="check"><input id="show-token" type="checkbox" /> 显示令牌</label>
+        </div>
+        <p class="hint">
+          令牌由 Windows 节点应用的「设置」窗口生成，请原样复制。节点未运行时可以先保存，扩展会按 1 秒→30 秒退避自动重连。
+        </p>
+        <div class="actions">
+          <button id="save" class="primary" type="button">保存</button>
+          <button id="test" type="button">连接测试</button>
+          <button id="reconnect" type="button">重新连接</button>
+          <button id="clear" type="button">清除本地设置</button>
+        </div>
+        <div id="message" class="message"></div>
+      </section>
+
+      <section class="card">
+        <h2>说明</h2>
+        <p class="hint" style="font-size: 13px">
+          「连接测试」会先保存当前输入，再等待桥接注册成功（最多 6 秒）。<br />
+          如果 Chrome 由节点应用以「托管模式」启动，配置会从扩展目录下的
+          <code>bridge-config.json</code> 自动读取；在此页面保存设置后以本地设置为准。<br />
+          使用 <code>page.eval</code> 或受限页面的兜底操作时 Chrome 会显示「正在调试此浏览器」提示条，这是
+          <code>debugger</code> 权限的正常行为。
+        </p>
+      </section>
+    </main>
+    <script src="options.js" type="module"></script>
+  </body>
+</html>
