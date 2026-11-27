@@ -19,4 +19,6 @@
 | `maxPendingPerSession` | `64` | 每个 DSH 会话的并发请求上限 |
 | `stateFile` | `$DSH_HOME/remote-nodes/state.json` | 节点注册表位置 |
 
+文件传输的默认单文件上限为 512 MiB；更严格的上限由协议和 Windows 节点配额共同决定。传输记录保存在 Host 进程内，插件重载后旧 `transfer_id` 只能报告 `unknown`，不能续传。
+
 插件没有第三方运行时依赖。功能设计和协议分别见 `docs/design.md` 与 `docs/protocol.md`。

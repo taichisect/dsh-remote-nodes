@@ -50,6 +50,15 @@ public sealed class NodeClient : IAsyncDisposable
 {
     private static readonly int[] BackoffMs = { 1000, 2000, 5000, 10000, 30000 };
 
+    /// <summary>Host-side inbound frame cap (docs/protocol.md 2).</summary>
+    private const int MaxFrameBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Probe batches stay clearly below the frame cap so the envelope keys and JSON
+    /// escaping never push a complete probe_result frame over 1 MiB.
+    /// </summary>
+    private const int ProbeBatchBytes = 512 * 1024;
+
     private readonly NodeClientCallbacks _callbacks;
     private readonly ResultCache _cache;
     private readonly bool _insecureTls;
@@ -431,12 +440,8 @@ public sealed class NodeClient : IAsyncDisposable
                         if (!string.IsNullOrEmpty(id)) ids.Add(id);
                     }
                 }
-                var (results, unknown) = _cache.Probe(ids);
-                var reply = Msg.Envelope("probe_result");
-                reply["results"] = results;
-                reply["unknown"] = unknown;
-                _ = SendAsync(reply);
-                Log.Debug($"probe ids={ids.Count} known={results.Count} unknown={unknown.Count}");
+                // Answer asynchronously so a slow send never stalls request intake.
+                _ = SendProbeResultAsync(ws, ids);
                 break;
             }
             case "request":
@@ -474,24 +479,48 @@ public sealed class NodeClient : IAsyncDisposable
         var parameters = Msg.Obj(message, "params") ?? new JsonObject();
 
         // Replay protection: a known request id is answered from the cache and
-        // is never executed a second time.
-        if (_cache.TryGet(requestId, out var cached))
+        // is never executed a second time. A tombstone (bulk result or oversized
+        // result) is still known, but its content is gone; it is not re-executed
+        // and probe reports it as unknown.
+        switch (_cache.Lookup(requestId, out var cached))
         {
-            Log.Debug($"request replay from cache id={requestId}");
-            _ = SendResultAsync(requestId, cached);
-            return;
+            case ResultCache.LookupResult.Cached:
+                Log.Debug($"request replay from cache id={requestId}");
+                _ = SendResultAsync(requestId, cached!);
+                return;
+            case ResultCache.LookupResult.Tombstone:
+                Log.Debug($"request replay answered as unknown tombstone id={requestId}");
+                _ = SendResultAsync(requestId, Msg.Fail(
+                    "unknown", "the result for this request is no longer retained; use a new request id"));
+                return;
         }
 
+        var isBulk = Msg.IsBulkOp(op);
         var requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        _activeRequests[requestId] = requestCts;
-        _activeInfos[requestId] = new ActiveRequestInfo(requestId, op, sessionId, AppPaths.NowMs());
-        _ = Task.Run(async () =>
+        // Atomically claim the id: a duplicate delivery while the operation is
+        // still running must never replace the active CTS or dispatch again.
+        if (!_activeRequests.TryAdd(requestId, requestCts))
         {
-            JsonObject payload;
+            Log.Debug($"duplicate in-flight request ignored id={requestId}");
+            requestCts.Dispose();
+            return;
+        }
+        _activeInfos[requestId] = new ActiveRequestInfo(requestId, op, sessionId, AppPaths.NowMs());
+        _ = Task.Run(
+            () => RunRequestAsync(requestId, sessionId, op, parameters, isBulk, requestCts.Token),
+            CancellationToken.None);
+    }
+
+    private async Task RunRequestAsync(string requestId, string sessionId, string op, JsonObject parameters,
+        bool bulk, CancellationToken requestToken)
+    {
+        var payload = Msg.Fail("internal", "node failed to handle the operation");
+        try
+        {
             try
             {
-                var result = await _callbacks.HandleRequestAsync(requestId, sessionId, op, parameters,
-                    requestCts.Token).ConfigureAwait(false);
+                var result = await _callbacks.HandleRequestAsync(requestId, sessionId, op, parameters, requestToken)
+                    .ConfigureAwait(false);
                 payload = Msg.Ok(result);
             }
             catch (OpException ex)
@@ -507,18 +536,44 @@ public sealed class NodeClient : IAsyncDisposable
                 Log.Exception($"request handler {op}", ex);
                 payload = Msg.Fail("internal", "node failed to handle the operation");
             }
-            finally
+            try
             {
-                _activeRequests.TryRemove(requestId, out var removedCts);
-                removedCts?.Dispose();
-                _activeInfos.TryRemove(requestId, out _);
+                _cache.Add(requestId, payload, bulk);
             }
-            _cache.Add(requestId, payload);
-            await SendResultAsync(requestId, payload).ConfigureAwait(false);
-        }, CancellationToken.None);
+            catch (Exception ex)
+            {
+                Log.Exception("cache request result", ex);
+            }
+        }
+        finally
+        {
+            // Cache the final result before dropping the in-flight marker so a
+            // replay racing with completion sees either "active" or "cached".
+            _activeRequests.TryRemove(requestId, out var removedCts);
+            removedCts?.Dispose();
+            _activeInfos.TryRemove(requestId, out _);
+        }
+        await SendResultAsync(requestId, payload).ConfigureAwait(false);
     }
 
     private async Task SendResultAsync(string requestId, JsonObject payload)
+    {
+        var envelope = BuildResultEnvelope(requestId, payload);
+        var bytes = SerializeMessage(envelope);
+        if (bytes.Length > MaxFrameBytes)
+        {
+            // A normal (non-bulk) result that cannot fit one channel frame is
+            // replaced with a small, explicit error instead of aborting the
+            // connection. The caller must narrow or re-request the data.
+            Log.Warn($"result frame exceeds {MaxFrameBytes} bytes id={requestId} bytes={bytes.Length}");
+            envelope = BuildResultEnvelope(requestId, Msg.Fail("payload_too_large",
+                "the operation result exceeds the 1 MiB channel frame limit; request less data or split the read"));
+            bytes = SerializeMessage(envelope);
+        }
+        await SendBytesAsync(bytes).ConfigureAwait(false);
+    }
+
+    private static JsonObject BuildResultEnvelope(string requestId, JsonObject payload)
     {
         var envelope = Msg.Envelope("result");
         envelope["request_id"] = requestId;
@@ -527,7 +582,104 @@ public sealed class NodeClient : IAsyncDisposable
             if (kv.Key is "request_id" or "v" or "type") continue;
             envelope[kv.Key] = kv.Value?.DeepClone();
         }
-        await SendAsync(envelope).ConfigureAwait(false);
+        return envelope;
+    }
+
+    /// <summary>
+    /// Split a probe answer into complete frames measured in actual UTF-8 JSON
+    /// bytes and await every send. On a send failure the remaining ids stay
+    /// unsettled so the host probes them again after reconnecting.
+    /// </summary>
+    private async Task SendProbeResultAsync(ClientWebSocket ws, List<string> requestIds)
+    {
+        var (results, unknown) = _cache.Probe(requestIds);
+        var pending = new List<(bool IsResult, JsonNode? Node)>(results.Count + unknown.Count);
+        foreach (var item in results) pending.Add((true, item));
+        foreach (var item in unknown) pending.Add((false, item));
+        if (pending.Count == 0) return;
+
+        // Each id is classified exactly once by Probe: cached content here, else
+        // the unknown list (tombstone or genuinely unknown).
+        var resultBatch = new JsonArray();
+        var unknownBatch = new JsonArray();
+        var frames = 0;
+        foreach (var item in pending)
+        {
+            AddProbeItem(resultBatch, unknownBatch, item);
+            if (ProbeFrameBytes(resultBatch, unknownBatch) <= ProbeBatchBytes) continue;
+
+            // Adding this item would exceed the batch budget: flush the previous
+            // batch and start a new one with the item alone.
+            RemoveProbeItem(resultBatch, unknownBatch, item);
+            if ((resultBatch.Count > 0 || unknownBatch.Count > 0) &&
+                !await TrySendProbeFrameAsync(ws, resultBatch, unknownBatch).ConfigureAwait(false))
+                return;
+            frames++;
+            resultBatch = new JsonArray();
+            unknownBatch = new JsonArray();
+            AddProbeItem(resultBatch, unknownBatch, item);
+
+            // Defensive only: cache budgets keep a single cached result well under
+            // the frame cap. If it ever happens, settle the id as unknown rather
+            // than closing the connection with an oversized frame.
+            if (ProbeFrameBytes(resultBatch, unknownBatch) > MaxFrameBytes)
+            {
+                RemoveProbeItem(resultBatch, unknownBatch, item);
+                if (item.IsResult && item.Node is JsonObject resultObj)
+                {
+                    var id = Msg.Str(resultObj, "request_id");
+                    if (!string.IsNullOrEmpty(id)) unknownBatch.Add(id);
+                }
+                if (ProbeFrameBytes(resultBatch, unknownBatch) > MaxFrameBytes)
+                {
+                    Log.Warn($"probe frame still exceeds {MaxFrameBytes} bytes; leaving ids for the next probe");
+                    unknownBatch.Clear();
+                }
+            }
+        }
+        if (resultBatch.Count > 0 || unknownBatch.Count > 0)
+        {
+            if (!await TrySendProbeFrameAsync(ws, resultBatch, unknownBatch).ConfigureAwait(false)) return;
+            frames++;
+        }
+        Log.Debug($"probe ids={requestIds.Count} known={results.Count} unknown={unknown.Count} frames={frames}");
+    }
+
+    private static void AddProbeItem(JsonArray results, JsonArray unknown, (bool IsResult, JsonNode? Node) item)
+    {
+        if (item.IsResult) results.Add(item.Node?.DeepClone());
+        else unknown.Add(item.Node?.DeepClone());
+    }
+
+    private static void RemoveProbeItem(JsonArray results, JsonArray unknown, (bool IsResult, JsonNode? Node) item)
+    {
+        var batch = item.IsResult ? results : unknown;
+        if (batch.Count > 0) batch.RemoveAt(batch.Count - 1);
+    }
+
+    private static int ProbeFrameBytes(JsonArray results, JsonArray unknown)
+    {
+        var reply = Msg.Envelope("probe_result");
+        reply["results"] = results.DeepClone();
+        reply["unknown"] = unknown.DeepClone();
+        return SerializeMessage(reply).Length;
+    }
+
+    private async Task<bool> TrySendProbeFrameAsync(ClientWebSocket ws, JsonArray results, JsonArray unknown)
+    {
+        var reply = Msg.Envelope("probe_result");
+        reply["results"] = results.DeepClone();
+        reply["unknown"] = unknown.DeepClone();
+        if (ws.State != WebSocketState.Open) return false;
+        try
+        {
+            return await SendRawAsync(ws, SerializeMessage(reply), CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"probe_result send failed: {ex.GetType().Name}");
+            return false;
+        }
     }
 
     public bool TryCancelRequest(string requestId)
@@ -540,11 +692,16 @@ public sealed class NodeClient : IAsyncDisposable
     /// <summary>Best-effort send; returns false when no connection is open.</summary>
     public async Task<bool> SendAsync(JsonObject message)
     {
+        return await SendBytesAsync(SerializeMessage(message)).ConfigureAwait(false);
+    }
+
+    private async Task<bool> SendBytesAsync(byte[] bytes)
+    {
         var ws = _socket;
         if (ws == null || ws.State != WebSocketState.Open) return false;
         try
         {
-            return await SendRawAsync(ws, message, CancellationToken.None).ConfigureAwait(false);
+            return await SendRawAsync(ws, bytes, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -553,9 +710,14 @@ public sealed class NodeClient : IAsyncDisposable
         }
     }
 
-    private async Task<bool> SendRawAsync(ClientWebSocket ws, JsonNode message, CancellationToken ct)
+    private static byte[] SerializeMessage(JsonNode message) =>
+        Encoding.UTF8.GetBytes(message.ToJsonString());
+
+    private Task<bool> SendRawAsync(ClientWebSocket ws, JsonNode message, CancellationToken ct) =>
+        SendRawAsync(ws, SerializeMessage(message), ct);
+
+    private async Task<bool> SendRawAsync(ClientWebSocket ws, byte[] bytes, CancellationToken ct)
     {
-        var bytes = Encoding.UTF8.GetBytes(message.ToJsonString());
         await _sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {

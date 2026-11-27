@@ -79,6 +79,17 @@ export const OP_ERROR_CODES = Object.freeze([
   'timeout',
   'not_supported',
   'internal',
+  'unknown',
+  'transfer_busy',
+  'transfer_not_found',
+  'chunk_conflict',
+  'chunk_gap',
+  'size_mismatch',
+  'hash_mismatch',
+  'source_changed',
+  'target_changed',
+  'quota_exceeded',
+  'payload_too_large',
 ])
 
 /** `notify` kinds defined in v1 (unknown kinds are still accepted). */

@@ -383,7 +383,14 @@ export class TestNode {
     }
   }
 
-  async helloRegister({ nodeId, token, instanceId, nodeRunId, name = 'DESKTOP-01' }) {
+  async helloRegister({
+    nodeId,
+    token,
+    instanceId,
+    nodeRunId,
+    name = 'DESKTOP-01',
+    capabilities = ['shell', 'fs', 'browser', 'desktop', 'file_transfer'],
+  }) {
     this.send({
       v: 1,
       type: 'hello',
@@ -395,7 +402,7 @@ export class TestNode {
       app: 'DshRemoteNode/1.0.0-test',
       os: 'Windows 10.0.19045',
       name,
-      capabilities: ['shell', 'fs', 'browser', 'desktop'],
+      capabilities,
       browser: { bridge_port: 47831, extension_connected: true },
       elevated: true,
       state: 'connected',
@@ -406,7 +413,12 @@ export class TestNode {
     return this.nextType('hello_ok')
   }
 
-  async helloPair({ pairingCode, nodeRunId, name = 'DESKTOP-01' }) {
+  async helloPair({
+    pairingCode,
+    nodeRunId,
+    name = 'DESKTOP-01',
+    capabilities = ['shell', 'fs', 'browser', 'desktop', 'file_transfer'],
+  }) {
     this.send({
       v: 1,
       type: 'hello',
@@ -416,7 +428,7 @@ export class TestNode {
       app: 'DshRemoteNode/1.0.0-test',
       os: 'Windows 10.0.19045',
       name,
-      capabilities: ['shell', 'fs', 'browser', 'desktop'],
+      capabilities,
       browser: { bridge_port: 47831, extension_connected: false },
       elevated: true,
       state: 'connected',
@@ -451,12 +463,13 @@ export function errorResult(requestId, code, message = code) {
  * Minimal Cordis-like context for plugin tests: records effects, tool
  * registrations and upgrade routes, and exposes a fake attachment service.
  */
-export function createFakeContext({ attachments } = {}) {
+export function createFakeContext({ attachments, workingDirectory, sandboxPolicy } = {}) {
   const upgrades = new Map()
   const routes = new Map()
   const tools = new Map()
   const effects = []
   const dispose = []
+  const listeners = new Map()
   const ctx = {
     logger() {
       return silentLogger()
@@ -465,6 +478,16 @@ export function createFakeContext({ attachments } = {}) {
       const result = fn()
       effects.push(fn)
       if (typeof result === 'function') dispose.push(result)
+      return result
+    },
+    on(event, listener) {
+      if (!listeners.has(event)) listeners.set(event, new Set())
+      listeners.get(event).add(listener)
+      return () => listeners.get(event)?.delete(listener)
+    },
+    async emit(event, ...args) {
+      let result
+      for (const listener of [...(listeners.get(event) ?? [])]) result = await listener(...args)
       return result
     },
     tools: {
@@ -486,8 +509,12 @@ export function createFakeContext({ attachments } = {}) {
     },
     get(name) {
       if (name === 'attachments') return attachments
+      if (name === 'workingDirectory') return workingDirectory
+      if (name === 'sandboxPolicy') return sandboxPolicy
       return undefined
     },
+    ...(workingDirectory === undefined ? {} : { workingDirectory }),
+    ...(sandboxPolicy === undefined ? {} : { sandboxPolicy }),
   }
   return {
     ctx,
@@ -495,6 +522,7 @@ export function createFakeContext({ attachments } = {}) {
     routes,
     tools,
     effects,
+    listeners,
     async disposeAll() {
       for (const disposer of dispose.splice(0).reverse()) {
         try {

@@ -13,10 +13,12 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import path from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { apply, inject, name as pluginName } from '../index.js'
 import { createRemoteTools, REMOTE_TOOL_NAMES } from '../lib/tools.js'
+import { createNodeTargetResolver, formatRemoteNodeReference } from '../lib/node-refs.js'
 import { saveImageAttachment, renderImageValue } from '../lib/images.js'
 import {
   TestNode,
@@ -123,6 +125,140 @@ function createFakeNodeResponder(label) {
   }
 }
 
+/** In-memory node-side implementation of the transfer ops used by the E2E test. */
+function createFakeTransferNode() {
+  const transfers = new Map()
+  const digest = data => createHash('sha256').update(data).digest('hex')
+  return {
+    transfers,
+    handle(op, params) {
+      if (op === 'fs.transfer.begin') {
+        const existing = transfers.get(params.transfer_id)
+        if (existing !== undefined) {
+          return {
+            transfer_id: params.transfer_id,
+            direction: existing.direction,
+            path: existing.path,
+            status: existing.direction === 'receive' ? 'receiving' : 'sending',
+            size: existing.size,
+            next_offset: existing.next_offset,
+          }
+        }
+        if (params.direction === 'receive') {
+          const transfer = {
+            direction: 'receive',
+            path: params.path,
+            size: params.size,
+            next_offset: 0,
+            chunks: [],
+            status: 'receiving',
+          }
+          transfers.set(params.transfer_id, transfer)
+          return {
+            transfer_id: params.transfer_id,
+            direction: 'receive',
+            path: params.path,
+            status: 'receiving',
+            size: params.size,
+            next_offset: 0,
+          }
+        }
+        const source = params.path === 'C:\\remote\\pull.bin' ? this.pullBytes : Buffer.alloc(0)
+        const transfer = {
+          direction: 'send',
+          path: params.path,
+          size: source.length,
+          next_offset: 0,
+          source,
+          chunks: [],
+          status: 'sending',
+        }
+        transfers.set(params.transfer_id, transfer)
+        return {
+          transfer_id: params.transfer_id,
+          direction: 'send',
+          path: params.path,
+          status: 'sending',
+          size: source.length,
+          next_offset: 0,
+        }
+      }
+      const transfer = transfers.get(params.transfer_id)
+      if (transfer === undefined) {
+        const error = new Error('no transfer')
+        error.code = 'transfer_not_found'
+        throw error
+      }
+      if (op === 'fs.transfer.write') {
+        const chunk = Buffer.from(params.data_b64, 'base64')
+        if (params.offset === transfer.next_offset) {
+          transfer.chunks.push(chunk)
+          transfer.next_offset += chunk.length
+        }
+        return {
+          transfer_id: params.transfer_id,
+          offset: params.offset,
+          bytes: chunk.length,
+          next_offset: transfer.next_offset,
+          duplicate: false,
+        }
+      }
+      if (op === 'fs.transfer.read') {
+        const chunk = transfer.source.subarray(params.offset, params.offset + Math.min(262144, params.max_bytes))
+        transfer.next_offset = params.offset + chunk.length
+        return {
+          transfer_id: params.transfer_id,
+          offset: params.offset,
+          data_b64: chunk.toString('base64'),
+          sha256: digest(chunk),
+          bytes: chunk.length,
+          eof: transfer.next_offset === transfer.size,
+          next_offset: transfer.next_offset,
+          total_size: transfer.size,
+        }
+      }
+      if (op === 'fs.transfer.commit') {
+        let bytes
+        if (transfer.direction === 'receive') bytes = Buffer.concat(transfer.chunks)
+        else bytes = transfer.source
+        if (bytes.length !== params.size || digest(bytes) !== params.sha256) {
+          const error = new Error('digest mismatch')
+          error.code = 'hash_mismatch'
+          throw error
+        }
+        transfer.status = 'completed'
+        transfer.next_offset = bytes.length
+        if (transfer.direction === 'receive') this.remoteBytes = bytes
+        return {
+          transfer_id: params.transfer_id,
+          status: 'completed',
+          path: transfer.path,
+          size: bytes.length,
+          sha256: params.sha256,
+        }
+      }
+      if (op === 'fs.transfer.status') {
+        return {
+          transfer_id: params.transfer_id,
+          direction: transfer.direction,
+          status: transfer.status,
+          path: transfer.path,
+          size: transfer.size,
+          next_offset: transfer.next_offset,
+          sha256: transfer.status === 'completed' ? digest(transfer.direction === 'receive' ? Buffer.concat(transfer.chunks) : transfer.source) : undefined,
+        }
+      }
+      if (op === 'fs.transfer.abort') {
+        transfer.status = transfer.status === 'completed' ? 'completed' : 'aborted'
+        return { transfer_id: params.transfer_id, status: transfer.status, cancelled: transfer.status === 'aborted' }
+      }
+      throw new Error(`unexpected transfer op ${op}`)
+    },
+    pullBytes: Buffer.alloc(0),
+    remoteBytes: null,
+  }
+}
+
 /** Wrap a synchronous responder into a protocol result message. */
 function responderAsHandler(responder) {
   return request => {
@@ -182,8 +318,19 @@ async function startRouteServer(route) {
 }
 
 /** One fully wired plugin instance for a test. */
-async function startPlugin({ temp, channelPath = '/remote-nodes/channel', reconnectGraceMs = 3000, attachments } = {}) {
-  const fake = createFakeContext({ attachments })
+async function startPlugin({
+  temp,
+  channelPath = '/remote-nodes/channel',
+  reconnectGraceMs = 3000,
+  attachments,
+  cwd = temp.dir,
+  sandboxMode = 'workspace-write',
+} = {}) {
+  const workingDirectory = { ensure: async () => cwd }
+  const sandboxPolicy = {
+    resolve: () => ({ mode: sandboxMode, workspaceRoot: cwd }),
+  }
+  const fake = createFakeContext({ attachments, workingDirectory, sandboxPolicy })
   const config = {
     channelPath,
     reconnectGraceMs,
@@ -198,12 +345,23 @@ async function startPlugin({ temp, channelPath = '/remote-nodes/channel', reconn
   return {
     fake,
     config,
+    cwd,
     url: routeServer.url,
     tools: fake.tools,
-    async runTool(toolName, args, { sessionId = 'sess_integration', execSignal = signal } = {}) {
+    async runTool(toolName, args, {
+      sessionId = 'sess_integration',
+      execSignal = signal,
+      callId = `call_${sessionId}`,
+      events = [],
+    } = {}) {
       const tool = fake.tools.get(toolName)
       assert.ok(tool, `tool ${toolName} is registered`)
-      return tool.execute(args, { agent: { id: sessionId }, signal: execSignal })
+      return tool.execute(args, {
+        agent: { id: sessionId, session: { header: { cwd }, events } },
+        signal: execSignal,
+        callId,
+        rootCallId: callId,
+      })
     },
     async close() {
       await fake.disposeAll()
@@ -213,19 +371,24 @@ async function startPlugin({ temp, channelPath = '/remote-nodes/channel', reconn
 }
 
 /** Pair a fake node through the real pairing tool and connect it. */
-async function pairAndConnect(plugin, { label = 'A', nodeRunId = 'run_A' } = {}) {
+async function pairAndConnect(plugin, { label = 'A', nodeRunId = 'run_A', capabilities } = {}) {
   const pairing = await plugin.runTool('remote_node_admin', { action: 'pair_begin' })
   assert.equal(pairing.ok, true)
   assert.match(pairing.pairing_code, /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/)
   const node = await TestNode.connect(plugin.url)
   node.requestHandler = responderAsHandler(createFakeNodeResponder(label))
-  const helloOk = await node.helloPair({ pairingCode: pairing.pairing_code, nodeRunId, name: `FAKE-${label}` })
+  const helloOk = await node.helloPair({
+    pairingCode: pairing.pairing_code,
+    nodeRunId,
+    name: `FAKE-${label}`,
+    ...(capabilities === undefined ? {} : { capabilities }),
+  })
   return { node, helloOk, pairing }
 }
 
 test('bundle exports the expected Host plugin shape', () => {
   assert.equal(pluginName, 'remote-nodes')
-  assert.deepEqual(inject, ['tools', 'webServer'])
+  assert.deepEqual(inject, ['tools', 'webServer', 'workingDirectory', 'sandboxPolicy'])
   assert.equal(typeof apply, 'function')
 })
 
@@ -344,6 +507,27 @@ test('pair → list → request tools → result round trip', async t => {
   assert.equal(read.ok, true)
   assert.equal(read.data, 'A file contents')
 
+  // A single fs.read/write is intentionally frame-sized; larger content must
+  // use the transfer tool instead of risking a >1 MiB channel message.
+  await assert.rejects(
+    plugin.runTool('remote_fs', {
+      node_id: nodeId,
+      action: 'read',
+      path: 'C:\\temp\\large.bin',
+      max_bytes: 1024 * 1024,
+    }),
+    /131072/,
+  )
+  await assert.rejects(
+    plugin.runTool('remote_fs', {
+      node_id: nodeId,
+      action: 'write',
+      path: 'C:\\temp\\large.txt',
+      data: 'x'.repeat(131073),
+    }),
+    /131072/,
+  )
+
   // Node-side error is a value, not a throw.
   paired.node.requestHandler = request => {
     if (request.op === 'fs.stat') return errorResult(request.request_id, 'not_found', 'no such file')
@@ -418,6 +602,178 @@ test('two nodes multiplex and images become attachments', async t => {
   assert.equal(desktopBlocks[0].type, 'image')
   assert.match(desktopBlocks[1].text, /Desktop screenshot/)
   assertLossless(desktopShot, 'remote_desktop_screenshot')
+})
+
+test('remote_file_transfer moves binary files without exposing content', async t => {
+  const temp = await makeTempDir()
+  t.after(() => temp.cleanup())
+  const plugin = await startPlugin({ temp, attachments: createFakeAttachments() })
+  t.after(() => plugin.close())
+  const paired = await pairAndConnect(plugin, { label: 'T', nodeRunId: 'run_transfer' })
+  t.after(() => paired.node.close())
+  const nodeId = paired.helloOk.node_id
+  const transferNode = createFakeTransferNode()
+  transferNode.handle = transferNode.handle.bind(transferNode)
+  paired.node.requestHandler = request => {
+    try {
+      return okResult(request.request_id, transferNode.handle(request.op, request.params ?? {}))
+    } catch (error) {
+      return errorResult(request.request_id, error.code ?? 'internal', error.message)
+    }
+  }
+
+  const pushBytes = randomBytes(300000)
+  const pushPath = path.join(temp.dir, 'push-source.bin')
+  await writeFile(pushPath, pushBytes)
+  const pushed = await plugin.runTool('remote_file_transfer', {
+    node_id: nodeId,
+    action: 'push',
+    local_path: 'push-source.bin',
+    remote_path: 'C:\\remote\\push.bin',
+  })
+  assert.equal(pushed.ok, true)
+  assert.equal(pushed.status, 'completed')
+  assert.equal(pushed.size, pushBytes.length)
+  assert.match(pushed.sha256, /^[0-9a-f]{64}$/)
+  assert.equal('data_b64' in pushed, false)
+  assert.deepEqual(transferNode.remoteBytes, pushBytes, 'the node received the exact bytes')
+
+  const pullBytes = randomBytes(280001)
+  transferNode.pullBytes = pullBytes
+  const pullName = 'pulled.bin'
+  const pulled = await plugin.runTool('remote_file_transfer', {
+    node_id: nodeId,
+    action: 'pull',
+    remote_path: 'C:\\remote\\pull.bin',
+    local_path: pullName,
+  })
+  assert.equal(pulled.ok, true)
+  assert.equal(pulled.status, 'completed')
+  assert.equal('data_b64' in pulled, false)
+  assert.deepEqual(await readFile(path.join(temp.dir, pullName)), pullBytes)
+
+  const status = await plugin.runTool('remote_file_transfer', {
+    node_id: nodeId,
+    action: 'status',
+    transfer_id: pulled.transfer_id,
+  })
+  assert.equal(status.ok, true)
+  assert.equal(status.status, 'completed')
+  assert.equal(status.transfer_id, pulled.transfer_id)
+
+  // The tool output is metadata only: no chunk payload may be rendered.
+  const rendered = plugin.tools.get('remote_file_transfer').output.render({}, pulled)
+  assert.equal(rendered.length, 1)
+  assert.equal(rendered[0].type, 'text')
+  assert.equal(rendered[0].text.includes(pullBytes.toString('base64').slice(0, 32)), false)
+})
+
+test('structured @node selection targets tools and rejects conflicts', async t => {
+  const temp = await makeTempDir()
+  t.after(() => temp.cleanup())
+  const plugin = await startPlugin({ temp, attachments: createFakeAttachments() })
+  t.after(() => plugin.close())
+  const nodeA = await pairAndConnect(plugin, { label: 'A', nodeRunId: 'run_ref_A' })
+  const nodeB = await pairAndConnect(plugin, { label: 'B', nodeRunId: 'run_ref_B' })
+  t.after(() => nodeA.node.close())
+  t.after(() => nodeB.node.close())
+  const idA = nodeA.helloOk.node_id
+  const idB = nodeB.helloOk.node_id
+
+  const direct = {
+    id: 'msg_direct_1',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: `inspect ${formatRemoteNodeReference({ nodeId: idA, label: 'FAKE-A' })}` }],
+  }
+  const decision = await plugin.fake.ctx.emit('agent/pre-step', {
+    turn: 1,
+    step: 1,
+    signal: new AbortController().signal,
+  }, async () => ({ kind: 'enter', messages: [direct] }))
+  assert.equal(decision.kind, 'enter')
+  assert.equal(decision.messages.length, 2)
+  assert.equal(decision.messages[1].source.kind, 'remote-nodes')
+
+  // A later tool step in the same turn still inherits the user's choice.
+  const events = [
+    { type: 'user/message', data: decision.messages[1] },
+    { type: 'tool/call', data: { turn: 1, step: 2, callId: 'call_ref_1', name: 'remote_node_status' } },
+  ]
+  const selected = await plugin.runTool('remote_node_status', {}, { events, callId: 'call_ref_1' })
+  assert.equal(selected.ok, true)
+  assert.equal(selected.node_id, idA)
+  await assert.rejects(
+    plugin.runTool('remote_node_status', { node_id: idB }, { events, callId: 'call_ref_1' }),
+    error => error?.code === 'node_selection_conflict',
+  )
+
+  // Multiple references never pick a default. An explicit id in the referenced
+  // set remains valid.
+  const directMulti = {
+    ...direct,
+    id: 'msg_direct_2',
+    content: [{
+      type: 'text',
+      text: `${formatRemoteNodeReference({ nodeId: idA, label: 'FAKE-A' })} `
+        + `${formatRemoteNodeReference({ nodeId: idB, label: 'FAKE-B' })}`,
+    }],
+  }
+  const multiDecision = await plugin.fake.ctx.emit('agent/pre-step', {
+    turn: 2,
+    step: 1,
+    signal: new AbortController().signal,
+  }, async () => ({ kind: 'enter', messages: [directMulti] }))
+  const multiEvents = [
+    { type: 'user/message', data: multiDecision.messages[1] },
+    { type: 'tool/call', data: { turn: 2, step: 1, callId: 'call_ref_2', name: 'remote_node_status' } },
+  ]
+  await assert.rejects(
+    plugin.runTool('remote_node_status', {}, { events: multiEvents, callId: 'call_ref_2' }),
+    error => error?.code === 'node_selection_ambiguous',
+  )
+  const explicit = await plugin.runTool('remote_node_status', { node_id: idB }, {
+    events: multiEvents,
+    callId: 'call_ref_2',
+  })
+  assert.equal(explicit.node_id, idB)
+
+  // A new turn without a structured reference does not inherit turn 1.
+  const noRefEvents = [
+    { type: 'tool/call', data: { turn: 3, step: 1, callId: 'call_ref_3', name: 'remote_node_status' } },
+  ]
+  await assert.rejects(
+    plugin.runTool('remote_node_status', {}, { events: noRefEvents, callId: 'call_ref_3' }),
+    error => error?.code === 'node_selection_required',
+  )
+})
+
+test('remote_file_transfer rejects an older node before sending any op', async t => {
+  const temp = await makeTempDir()
+  t.after(() => temp.cleanup())
+  const plugin = await startPlugin({ temp, attachments: createFakeAttachments() })
+  t.after(() => plugin.close())
+  const paired = await pairAndConnect(plugin, {
+    label: 'OLD',
+    nodeRunId: 'run_old',
+    capabilities: ['shell', 'fs', 'browser', 'desktop'],
+  })
+  t.after(() => paired.node.close())
+  let requests = 0
+  paired.node.requestHandler = request => {
+    requests += 1
+    return okResult(request.request_id, {})
+  }
+  await assert.rejects(
+    plugin.runTool('remote_file_transfer', {
+      node_id: paired.helloOk.node_id,
+      action: 'pull',
+      remote_path: 'C:\\remote\\old.bin',
+      local_path: 'old.bin',
+    }),
+    /does not support file transfer/,
+  )
+  assert.equal(requests, 0)
 })
 
 test('unknown and offline nodes throw; aborted execution throws', async t => {
@@ -646,5 +1002,5 @@ test('default state file path is used when config omits stateFile', async t => {
 
 test('createRemoteTools rejects a missing controller', () => {
   assert.throws(() => createRemoteTools({ controller: undefined, ctx: {} }), /Controller/)
-  assert.equal(REMOTE_TOOL_NAMES.length, 10)
+  assert.equal(REMOTE_TOOL_NAMES.length, 11)
 })

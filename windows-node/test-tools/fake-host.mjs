@@ -5,8 +5,9 @@
  * It runs a plain node:http server with an RFC6455 WebSocket upgrade on
  * /remote-nodes/channel (no external dependencies), accepts pair mode with a
  * fixed pairing code, issues node credentials, then reconnects with the node in
- * register mode and drives every shell/fs/desktop/node op required by the
- * contract, including a disconnect/reconnect probe replay round.
+ * register mode and drives every shell/fs/transfer/desktop/node op required by
+ * the contract, including a >= 600 KiB fs.transfer round trip in both
+ * directions and a disconnect/reconnect probe replay round.
  *
  * Usage:
  *   node fake-host.mjs --port 47899 --pair-code ABCD-EFGH \
@@ -510,6 +511,491 @@ function checkScreen(screenshot, label) {
   return info;
 }
 
+// ---------------------------------------------------------------- fs.transfer suite
+
+const TRANSFER_CHUNK = 262144; // docs/protocol.md 4.6 recommended chunk size
+const TRANSFER_SOURCE_BYTES = 700 * 1024; // >= 600 KiB, larger than a single fs.write
+
+function transferId(label) {
+  return 'xfr_' + label + '_' + crypto.randomBytes(8).toString('hex');
+}
+
+function sha256Hex(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function joinWin(dir, name) {
+  // Canonical backslashes keep comparison with node-returned paths reliable even
+  // when --win-workdir is passed with forward slashes.
+  return dir.replace(/\//g, '\\').replace(/[\\]+$/, '') + '\\' + name;
+}
+
+function sameWinPath(a, b) {
+  return typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
+}
+
+function opErrorCode(reply) {
+  return reply && reply.error && reply.error.code ? reply.error.code : null;
+}
+
+/**
+ * End-to-end fs.transfer.* coverage (docs/protocol.md 4.6).
+ *
+ * The big source file is first pushed with a node.receive transfer because
+ * fs.write cannot carry it, then pulled back with node.send. Only sizes,
+ * offsets and digests are recorded; file bytes and base64 never enter
+ * result.json.
+ */
+async function runTransferSuite() {
+  const sourcePath = joinWin(winWorkDir, 'xfr-source.bin');
+  const mismatchPath = joinWin(winWorkDir, 'xfr-size-mismatch.bin');
+  const abortPath = joinWin(winWorkDir, 'xfr-abort.bin');
+  const createdPaths = [sourcePath, mismatchPath, abortPath];
+  const activeIds = new Set();
+
+  async function beginTransferOp(label, direction, id, targetPath, extra) {
+    const params = Object.assign({ direction, transfer_id: id, path: targetPath }, extra || {});
+    const reply = await request('fs.transfer.begin', params);
+    const result = okResult(reply, label + '.ok');
+    if (result) activeIds.add(id);
+    return result;
+  }
+
+  async function writeChunk(label, id, offset, data, shaOverride) {
+    const reply = await request('fs.transfer.write', {
+      transfer_id: id,
+      offset,
+      data_b64: data.toString('base64'),
+      sha256: shaOverride || sha256Hex(data),
+    });
+    return { reply, result: okResult(reply, label + '.ok') };
+  }
+
+  async function commitTransfer(label, id, size, sha) {
+    const reply = await request('fs.transfer.commit', { transfer_id: id, size, sha256: sha });
+    // A resolved commit is terminal (completed or failed); a thrown timeout keeps
+    // the id tracked so cleanup can still abort it.
+    activeIds.delete(id);
+    return { reply, result: okResult(reply, label + '.ok') };
+  }
+
+  async function deleteFileBestEffort(target) {
+    try {
+      await request('fs.delete', { path: target });
+    } catch {
+      // Ignore failures while cleaning up a test work directory.
+    }
+  }
+
+  async function verifyNoTransferTempFiles(label) {
+    const reply = await request('fs.list', { path: winWorkDir, max_entries: 1000 });
+    const listing = okResult(reply, label + '.list.ok');
+    if (!listing) return;
+    const temps = (listing.entries || []).filter((entry) =>
+      entry && typeof entry.name === 'string' && /^\.dsh-xfr-[0-9a-f]+\.tmp$/i.test(entry.name));
+    check(label + '.no_temp_files', temps.length === 0, temps.map((entry) => entry.name));
+  }
+
+  let cleanedUp = false;
+  try {
+    // A previous interrupted run may have left artifacts in the shared work dir.
+    for (const target of createdPaths) await deleteFileBestEffort(target);
+    const staleReply = await request('fs.list', { path: winWorkDir, max_entries: 2000 });
+    const staleEntries = staleReply.ok && staleReply.result && Array.isArray(staleReply.result.entries)
+      ? staleReply.result.entries : [];
+    for (const entry of staleEntries) {
+      if (entry && typeof entry.name === 'string' && /^\.dsh-xfr-[0-9a-f]+\.tmp$/i.test(entry.name) &&
+          typeof entry.path === 'string') {
+        await deleteFileBestEffort(entry.path);
+      }
+    }
+
+    // ---- node.receive: establish the big source file (fs.transfer.write path)
+    const sourceBytes = crypto.randomBytes(TRANSFER_SOURCE_BYTES);
+    const sourceSha = sha256Hex(sourceBytes);
+    const sourceTransferId = transferId('recv_src');
+    const sourceBegin = await beginTransferOp('fs.transfer.receive.begin', 'receive', sourceTransferId, sourcePath,
+      { size: sourceBytes.length });
+    let sourcePublished = false;
+    let receiveChunks = 0;
+    if (sourceBegin) {
+      check('fs.transfer.receive.begin.transfer_id', sourceBegin.transfer_id === sourceTransferId,
+        sourceBegin.transfer_id);
+      check('fs.transfer.receive.begin.direction', sourceBegin.direction === 'receive', sourceBegin.direction);
+      check('fs.transfer.receive.begin.status', sourceBegin.status === 'receiving', sourceBegin.status);
+      check('fs.transfer.receive.begin.size', sourceBegin.size === sourceBytes.length, sourceBegin.size);
+      check('fs.transfer.receive.begin.next_offset', sourceBegin.next_offset === 0, sourceBegin.next_offset);
+      check('fs.transfer.receive.begin.path', sameWinPath(sourceBegin.path, sourcePath), sourceBegin.path);
+
+      let receivedBytes = 0;
+      while (receivedBytes < sourceBytes.length && receiveChunks < 64) {
+        const start = receivedBytes;
+        const end = Math.min(start + TRANSFER_CHUNK, sourceBytes.length);
+        const chunk = sourceBytes.subarray(start, end);
+        const written = await writeChunk('fs.transfer.receive.chunk' + receiveChunks, sourceTransferId, start, chunk);
+        if (!written.result) break;
+        check('fs.transfer.receive.chunk' + receiveChunks + '.offset',
+          written.result.offset === start, written.result.offset);
+        check('fs.transfer.receive.chunk' + receiveChunks + '.bytes',
+          written.result.bytes === chunk.length, written.result.bytes);
+        check('fs.transfer.receive.chunk' + receiveChunks + '.next_offset',
+          written.result.next_offset === end, written.result.next_offset);
+        check('fs.transfer.receive.chunk' + receiveChunks + '.duplicate',
+          written.result.duplicate === false, written.result.duplicate);
+        receivedBytes = written.result.next_offset;
+        receiveChunks++;
+
+        if (receiveChunks === 1) {
+          // An exact retry of the acknowledged chunk is idempotent.
+          const duplicate = await writeChunk('fs.transfer.receive.duplicate', sourceTransferId, 0, chunk);
+          if (duplicate.result) {
+            check('fs.transfer.receive.duplicate.duplicate',
+              duplicate.result.duplicate === true, duplicate.result.duplicate);
+            check('fs.transfer.receive.duplicate.bytes',
+              duplicate.result.bytes === chunk.length, duplicate.result.bytes);
+            check('fs.transfer.receive.duplicate.next_offset',
+              duplicate.result.next_offset === receivedBytes, duplicate.result.next_offset);
+          }
+
+          const statusReply = await request('fs.transfer.status', { transfer_id: sourceTransferId });
+          const status = okResult(statusReply, 'fs.transfer.status.receiving.ok');
+          if (status) {
+            check('fs.transfer.status.receiving.transfer_id',
+              status.transfer_id === sourceTransferId, status.transfer_id);
+            check('fs.transfer.status.receiving.direction', status.direction === 'receive', status.direction);
+            check('fs.transfer.status.receiving.status', status.status === 'receiving', status.status);
+            check('fs.transfer.status.receiving.path', sameWinPath(status.path, sourcePath), status.path);
+            check('fs.transfer.status.receiving.size', status.size === sourceBytes.length, status.size);
+            check('fs.transfer.status.receiving.next_offset',
+              status.next_offset === receivedBytes, status.next_offset);
+            check('fs.transfer.status.receiving.total_size',
+              status.total_size === sourceBytes.length, status.total_size);
+          }
+
+          const earlyStat = await request('fs.stat', { path: sourcePath });
+          check('fs.transfer.receive.not_published_before_commit',
+            earlyStat.ok === false && opErrorCode(earlyStat) === 'not_found', earlyStat.error);
+
+          if (receivedBytes < sourceBytes.length) {
+            const nextEnd = Math.min(receivedBytes + TRANSFER_CHUNK, sourceBytes.length);
+            const nextChunk = sourceBytes.subarray(receivedBytes, nextEnd);
+            const badShaReply = await request('fs.transfer.write', {
+              transfer_id: sourceTransferId,
+              offset: receivedBytes,
+              data_b64: nextChunk.toString('base64'),
+              sha256: sha256Hex(Buffer.from('dsh fake host: wrong chunk digest')),
+            });
+            check('fs.transfer.receive.write.bad_sha',
+              badShaReply.ok === false && opErrorCode(badShaReply) === 'hash_mismatch', badShaReply.error);
+
+            const gapReply = await request('fs.transfer.write', {
+              transfer_id: sourceTransferId,
+              offset: receivedBytes + 1,
+              data_b64: nextChunk.toString('base64'),
+              sha256: sha256Hex(nextChunk),
+            });
+            check('fs.transfer.receive.write.gap',
+              gapReply.ok === false && opErrorCode(gapReply) === 'chunk_gap' &&
+              String((gapReply.error && gapReply.error.message) || '').includes('next_offset=' + receivedBytes),
+              gapReply.error);
+          }
+        }
+      }
+
+      check('fs.transfer.receive.chunks',
+        receiveChunks === Math.ceil(sourceBytes.length / TRANSFER_CHUNK), receiveChunks);
+      check('fs.transfer.receive.bytes_total', receivedBytes === sourceBytes.length, receivedBytes);
+      if (receivedBytes === sourceBytes.length) {
+        const committed = await commitTransfer('fs.transfer.receive.commit', sourceTransferId,
+          sourceBytes.length, sourceSha);
+        if (committed.result) {
+          check('fs.transfer.receive.commit.transfer_id',
+            committed.result.transfer_id === sourceTransferId, committed.result.transfer_id);
+          check('fs.transfer.receive.commit.status',
+            committed.result.status === 'completed', committed.result.status);
+          check('fs.transfer.receive.commit.size',
+            committed.result.size === sourceBytes.length, committed.result.size);
+          check('fs.transfer.receive.commit.sha256', committed.result.sha256 === sourceSha, committed.result.sha256);
+          sourcePublished = true;
+          const publishedStat = await request('fs.stat', { path: sourcePath });
+          const published = okResult(publishedStat, 'fs.transfer.receive.published.ok');
+          if (published) {
+            check('fs.transfer.receive.published.type', published.type === 'file', published.type);
+            check('fs.transfer.receive.published.size', published.size === sourceBytes.length, published.size);
+          }
+        }
+      }
+    }
+
+    // ---- node.send: pull the same file back and verify every chunk
+    if (sourcePublished) {
+      const sendTransferId = transferId('send_src');
+      const sendBegin = await beginTransferOp('fs.transfer.send.begin', 'send', sendTransferId, sourcePath);
+      if (sendBegin) {
+        check('fs.transfer.send.begin.transfer_id', sendBegin.transfer_id === sendTransferId, sendBegin.transfer_id);
+        check('fs.transfer.send.begin.direction', sendBegin.direction === 'send', sendBegin.direction);
+        check('fs.transfer.send.begin.status', sendBegin.status === 'sending', sendBegin.status);
+        check('fs.transfer.send.begin.size', sendBegin.size === sourceBytes.length, sendBegin.size);
+        check('fs.transfer.send.begin.next_offset', sendBegin.next_offset === 0, sendBegin.next_offset);
+        check('fs.transfer.send.begin.path', sameWinPath(sendBegin.path, sourcePath), sendBegin.path);
+
+        const wrongOffset = await request('fs.transfer.read', {
+          transfer_id: sendTransferId,
+          offset: 1,
+          max_bytes: 1024,
+        });
+        check('fs.transfer.send.read.gap',
+          wrongOffset.ok === false && opErrorCode(wrongOffset) === 'chunk_gap' &&
+          String((wrongOffset.error && wrongOffset.error.message) || '').includes('next_offset=0'),
+          wrongOffset.error);
+
+        const pieces = [];
+        let sendOffset = 0;
+        let sendChunks = 0;
+        while (sendOffset < sourceBytes.length && sendChunks < 64) {
+          const reply = await request('fs.transfer.read', {
+            transfer_id: sendTransferId,
+            offset: sendOffset,
+            max_bytes: TRANSFER_CHUNK,
+          });
+          const readResult = okResult(reply, 'fs.transfer.send.read' + sendChunks + '.ok');
+          if (!readResult) break;
+          const decoded = Buffer.from(typeof readResult.data_b64 === 'string' ? readResult.data_b64 : '', 'base64');
+          const expectedBytes = Math.min(TRANSFER_CHUNK, sourceBytes.length - sendOffset);
+          const actualSha = sha256Hex(decoded);
+          check('fs.transfer.send.read' + sendChunks + '.offset',
+            readResult.offset === sendOffset, readResult.offset);
+          check('fs.transfer.send.read' + sendChunks + '.bytes',
+            readResult.bytes === expectedBytes && decoded.length === expectedBytes,
+            { reported: readResult.bytes, decoded: decoded.length, expected: expectedBytes });
+          check('fs.transfer.send.read' + sendChunks + '.sha256',
+            readResult.sha256 === actualSha, { reported: readResult.sha256, actual: actualSha });
+          check('fs.transfer.send.read' + sendChunks + '.next_offset',
+            readResult.next_offset === sendOffset + expectedBytes, readResult.next_offset);
+          check('fs.transfer.send.read' + sendChunks + '.total_size',
+            readResult.total_size === sourceBytes.length, readResult.total_size);
+          check('fs.transfer.send.read' + sendChunks + '.eof',
+            readResult.eof === (sendOffset + expectedBytes >= sourceBytes.length), readResult.eof);
+          pieces.push(decoded);
+          sendOffset = readResult.next_offset;
+          sendChunks++;
+          if (sendChunks === 1) {
+            // A lost bulk result is recovered by asking for the same offset
+            // with a new request id; the node replays its retained chunk
+            // without advancing next_offset or hashing it twice.
+            const replayReply = await request('fs.transfer.read', {
+              transfer_id: sendTransferId,
+              offset: readResult.offset,
+              max_bytes: TRANSFER_CHUNK,
+            });
+            const replay = okResult(replayReply, 'fs.transfer.send.replay.ok');
+            if (replay) {
+              check('fs.transfer.send.replay.data', replay.data_b64 === readResult.data_b64);
+              check('fs.transfer.send.replay.next_offset',
+                replay.next_offset === readResult.next_offset, replay.next_offset);
+              check('fs.transfer.send.replay.sha256', replay.sha256 === readResult.sha256);
+            }
+          }
+          if (readResult.eof) break;
+        }
+
+        check('fs.transfer.send.read.chunks',
+          sendChunks === Math.ceil(sourceBytes.length / TRANSFER_CHUNK), sendChunks);
+        check('fs.transfer.send.read.bytes_total', sendOffset === sourceBytes.length, sendOffset);
+        const rebuilt = Buffer.concat(pieces);
+        check('fs.transfer.send.content_matches',
+          rebuilt.length === sourceBytes.length && Buffer.compare(rebuilt, sourceBytes) === 0,
+          { bytes: rebuilt.length, sha256: sha256Hex(rebuilt) });
+
+        if (sendOffset === sourceBytes.length) {
+          const sendCommitted = await commitTransfer('fs.transfer.send.commit', sendTransferId,
+            sourceBytes.length, sourceSha);
+          if (sendCommitted.result) {
+            check('fs.transfer.send.commit.transfer_id',
+              sendCommitted.result.transfer_id === sendTransferId, sendCommitted.result.transfer_id);
+            check('fs.transfer.send.commit.status',
+              sendCommitted.result.status === 'completed', sendCommitted.result.status);
+            check('fs.transfer.send.commit.size',
+              sendCommitted.result.size === sourceBytes.length, sendCommitted.result.size);
+            check('fs.transfer.send.commit.sha256',
+              sendCommitted.result.sha256 === sourceSha, sendCommitted.result.sha256);
+          }
+        }
+      }
+    }
+
+    // ---- node.receive: declared size does not match the received bytes at commit
+    const mismatchBytes = crypto.randomBytes(4096);
+    const mismatchDeclared = mismatchBytes.length + 100;
+    const mismatchTransferId = transferId('recv_size_mismatch');
+    const mismatchBegin = await beginTransferOp('fs.transfer.size_mismatch.begin', 'receive', mismatchTransferId,
+      mismatchPath, { size: mismatchDeclared });
+    if (mismatchBegin) {
+      check('fs.transfer.size_mismatch.begin.size', mismatchBegin.size === mismatchDeclared, mismatchBegin.size);
+      const mismatchWritten = await writeChunk('fs.transfer.size_mismatch.write', mismatchTransferId, 0, mismatchBytes);
+      if (mismatchWritten.result) {
+        check('fs.transfer.size_mismatch.write.next_offset',
+          mismatchWritten.result.next_offset === mismatchBytes.length, mismatchWritten.result.next_offset);
+        const mismatchCommit = await request('fs.transfer.commit', {
+          transfer_id: mismatchTransferId,
+          size: mismatchDeclared,
+          sha256: sha256Hex(mismatchBytes),
+        });
+        check('fs.transfer.size_mismatch.commit',
+          mismatchCommit.ok === false && opErrorCode(mismatchCommit) === 'size_mismatch', mismatchCommit.error);
+        activeIds.delete(mismatchTransferId);
+        const mismatchStatus = await request('fs.transfer.status', { transfer_id: mismatchTransferId });
+        const mismatchStatusResult = okResult(mismatchStatus, 'fs.transfer.size_mismatch.status.ok');
+        if (mismatchStatusResult) {
+          check('fs.transfer.size_mismatch.status.failed',
+            mismatchStatusResult.status === 'failed', mismatchStatusResult.status);
+          check('fs.transfer.size_mismatch.status.error_code',
+            !!mismatchStatusResult.error && mismatchStatusResult.error.code === 'size_mismatch',
+            mismatchStatusResult.error);
+        }
+        const mismatchStat = await request('fs.stat', { path: mismatchPath });
+        check('fs.transfer.size_mismatch.target_absent',
+          mismatchStat.ok === false && opErrorCode(mismatchStat) === 'not_found', mismatchStat.error);
+      }
+    }
+
+    // ---- node.receive: new targets are not overwritten without overwrite:true
+    if (sourcePublished) {
+      const existingTransferId = transferId('recv_exists');
+      const existingReply = await request('fs.transfer.begin', {
+        direction: 'receive',
+        transfer_id: existingTransferId,
+        path: sourcePath,
+        size: 16,
+      });
+      check('fs.transfer.receive.default_no_overwrite',
+        existingReply.ok === false && opErrorCode(existingReply) === 'target_changed', existingReply.error);
+      if (existingReply.ok) activeIds.add(existingTransferId);
+
+      const overwriteBytes = crypto.randomBytes(4096);
+      const overwriteTransferId = transferId('recv_overwrite');
+      const overwriteBegin = await beginTransferOp('fs.transfer.overwrite.begin', 'receive', overwriteTransferId,
+        sourcePath, { size: overwriteBytes.length, overwrite: true });
+      if (overwriteBegin) {
+        const overwriteWritten = await writeChunk('fs.transfer.overwrite.write', overwriteTransferId, 0, overwriteBytes);
+        if (overwriteWritten.result) {
+          const overwriteCommitted = await commitTransfer('fs.transfer.overwrite.commit', overwriteTransferId,
+            overwriteBytes.length, sha256Hex(overwriteBytes));
+          if (overwriteCommitted.result) {
+            check('fs.transfer.overwrite.commit.transfer_id',
+              overwriteCommitted.result.transfer_id === overwriteTransferId, overwriteCommitted.result.transfer_id);
+            check('fs.transfer.overwrite.commit.status',
+              overwriteCommitted.result.status === 'completed', overwriteCommitted.result.status);
+            check('fs.transfer.overwrite.commit.size',
+              overwriteCommitted.result.size === overwriteBytes.length, overwriteCommitted.result.size);
+            const readBackReply = await request('fs.read', { path: sourcePath, encoding: 'base64', max_bytes: 8192 });
+            const readBack = okResult(readBackReply, 'fs.transfer.overwrite.read_back.ok');
+            if (readBack) {
+              const got = Buffer.from(typeof readBack.data === 'string' ? readBack.data : '', 'base64');
+              check('fs.transfer.overwrite.content_matches',
+                got.length === overwriteBytes.length && Buffer.compare(got, overwriteBytes) === 0,
+                { bytes: got.length, sha256: sha256Hex(got) });
+              check('fs.transfer.overwrite.eof', readBack.eof === true, readBack.eof);
+            }
+          }
+        }
+      }
+    }
+
+    // ---- abort an in-flight receive: status flips and nothing is published or left behind
+    const abortBytes = crypto.randomBytes(10000);
+    const abortTransferId = transferId('recv_abort');
+    const abortBegin = await beginTransferOp('fs.transfer.abort.begin', 'receive', abortTransferId, abortPath,
+      { size: abortBytes.length });
+    if (abortBegin) {
+      const partial = abortBytes.subarray(0, 4096);
+      const abortWritten = await writeChunk('fs.transfer.abort.write', abortTransferId, 0, partial);
+      if (abortWritten.result) {
+        check('fs.transfer.abort.write.next_offset',
+          abortWritten.result.next_offset === partial.length, abortWritten.result.next_offset);
+        const abortingStatus = await request('fs.transfer.status', { transfer_id: abortTransferId });
+        const receivingStatus = okResult(abortingStatus, 'fs.transfer.abort.status.ok');
+        if (receivingStatus) {
+          check('fs.transfer.abort.status.receiving', receivingStatus.status === 'receiving', receivingStatus.status);
+          check('fs.transfer.abort.status.next_offset',
+            receivingStatus.next_offset === partial.length, receivingStatus.next_offset);
+        }
+        const abortReply = await request('fs.transfer.abort', { transfer_id: abortTransferId });
+        const abortResult = okResult(abortReply, 'fs.transfer.abort.ok');
+        activeIds.delete(abortTransferId);
+        if (abortResult) {
+          check('fs.transfer.abort.result.status', abortResult.status === 'aborted', abortResult.status);
+        }
+        const afterAbort = await request('fs.transfer.status', { transfer_id: abortTransferId });
+        const afterAbortStatus = okResult(afterAbort, 'fs.transfer.abort.after_status.ok');
+        if (afterAbortStatus) {
+          check('fs.transfer.abort.after_status.aborted',
+            afterAbortStatus.status === 'aborted', afterAbortStatus.status);
+        }
+        const abortStat = await request('fs.stat', { path: abortPath });
+        check('fs.transfer.abort.target_absent',
+          abortStat.ok === false && opErrorCode(abortStat) === 'not_found', abortStat.error);
+        const repeatedAbort = await request('fs.transfer.abort', { transfer_id: abortTransferId });
+        const repeatedResult = okResult(repeatedAbort, 'fs.transfer.abort.repeat.ok');
+        if (repeatedResult) {
+          check('fs.transfer.abort.repeat.status', repeatedResult.status === 'aborted', repeatedResult.status);
+        }
+        await verifyNoTransferTempFiles('fs.transfer.abort');
+      }
+    }
+
+    // ---- path validation: directory targets, relative paths and UNC are rejected
+    const rejectCases = [
+      { name: 'directory_target', params: { direction: 'receive', path: winWorkDir, size: 16 } },
+      { name: 'directory_source', params: { direction: 'send', path: winWorkDir } },
+      { name: 'relative_path', params: { direction: 'receive', path: 'xfr-relative.bin', size: 16 } },
+      { name: 'unc_path', params: { direction: 'send', path: '\\\\server\\share\\xfr.bin' } },
+    ];
+    for (const testCase of rejectCases) {
+      const reply = await request('fs.transfer.begin', Object.assign({
+        transfer_id: transferId('reject_' + testCase.name),
+      }, testCase.params));
+      check('fs.transfer.reject.' + testCase.name,
+        reply.ok === false && opErrorCode(reply) === 'bad_request', reply.error);
+    }
+
+    // ---- cleanup: delete every file this suite created, never winWorkDir itself
+    for (const id of [...activeIds]) {
+      try {
+        await request('fs.transfer.abort', { transfer_id: id });
+      } catch {
+        // ignored during cleanup
+      }
+      activeIds.delete(id);
+    }
+    for (const target of createdPaths) await deleteFileBestEffort(target);
+    const leftovers = [];
+    for (const target of createdPaths) {
+      let statReply = null;
+      try {
+        statReply = await request('fs.stat', { path: target });
+      } catch {
+        // A timeout during teardown still counts as not verified.
+      }
+      if (statReply && statReply.ok) leftovers.push(target);
+    }
+    check('fs.transfer.cleanup.files_removed', leftovers.length === 0, leftovers);
+    await verifyNoTransferTempFiles('fs.transfer.cleanup');
+    cleanedUp = true;
+  } finally {
+    if (!cleanedUp) {
+      for (const id of [...activeIds]) {
+        try {
+          await request('fs.transfer.abort', { transfer_id: id });
+        } catch {
+          // ignored during cleanup
+        }
+      }
+      for (const target of createdPaths) await deleteFileBestEffort(target);
+    }
+  }
+}
+
 async function runSuite(conn, hello) {
   // Give the node a moment; also exercise server-initiated heartbeat.
   const pingNonce = 'nonce-' + Date.now();
@@ -757,6 +1243,9 @@ async function runSuite(conn, hello) {
       check('browser.status.bridge_port', typeof browserStatus.bridge_port === 'number' && browserStatus.bridge_port > 0,
         browserStatus.bridge_port);
     }
+
+    // ---- fs.transfer.* (docs/protocol.md 4.6)
+    await runTransferSuite();
 
     // ---- node.resources
     reply = await request('node.resources', {});

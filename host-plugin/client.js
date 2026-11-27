@@ -5,7 +5,11 @@
  *  - a sidebar entry (left column, after the shipped panels),
  *  - the global "remote nodes" management page in the main column,
  *  - a compact connection pill in the conversation composer dock that expands
- *    into the live state of the connected nodes.
+ *    into the live state of the connected nodes,
+ * plus an optional `@` input-trigger source that lists paired nodes as
+ * `dsh-remote-node:` references. The source registers through the optional
+ * `ctx.inputTriggers` service, so a page without that service still loads
+ * the panel and the dock unchanged.
  *
  * All data and mutations go through the Host half's owner-only routes under
  * `/remote-nodes-admin`; this module never talks to a Windows node directly.
@@ -37,6 +41,10 @@ window.__ModuleLoader__.load({
     const POLL_MS = 4000
     /** Faster cadence while the pairing dialog waits for a device. */
     const FAST_POLL_MS = 1200
+    /** Canonical mention scheme; the Host parses identity from `node_id` alone. */
+    const NODE_REFERENCE_SCHEME = 'dsh-remote-node:'
+    /** Candidate-source name; the native `@file`/`@session` source is "reference". */
+    const INPUT_SOURCE_NAME = 'remote-nodes'
 
     // ---------------------------------------------------------------- locale
 
@@ -62,6 +70,8 @@ window.__ModuleLoader__.load({
       'status.lastSeen': '最后在线 {time}',
       'status.neverConnected': '从未连接',
       'status.connectedFor': '已连接 {time}',
+      'ref.section': '远程节点',
+      'ref.description': '{status} · #{id}',
       'device.os': '系统',
       'device.app': '版本',
       'pair.title': '添加设备',
@@ -138,6 +148,8 @@ window.__ModuleLoader__.load({
       'status.lastSeen': 'Last seen {time}',
       'status.neverConnected': 'Never connected',
       'status.connectedFor': 'Connected for {time}',
+      'ref.section': 'Remote nodes',
+      'ref.description': '{status} · #{id}',
       'device.os': 'OS',
       'device.app': 'Version',
       'pair.title': 'Add device',
@@ -359,6 +371,52 @@ window.__ModuleLoader__.load({
       return { key: 'offline', text: t('status.offline') }
     }
 
+    /** One node row from a state snapshot, if the row still exists. */
+    function findNode(data, nodeId) {
+      return (data?.nodes ?? []).find(node => node.node_id === nodeId)
+    }
+
+    /**
+     * Escape a display label for the canonical mention token
+     * `@[label](dsh-remote-node:<node_id>)`. This matches the Host's
+     * `lib/node-refs.js` encoding: a backslash escapes the next character, so
+     * only `\` and the label-closing `]` need escaping.
+     */
+    function escapeMentionLabel(label) {
+      return String(label).replace(/[\\\]]/g, character => `\\${character}`)
+    }
+
+    /** Canonical mention token for one node; identity is always the node id. */
+    function nodeMention(nodeId, label) {
+      return `@[${escapeMentionLabel(label)}](${NODE_REFERENCE_SCHEME}${nodeId})`
+    }
+
+    /** Last 8 characters of a node id, enough to tell same-named nodes apart. */
+    function shortNodeId(nodeId) {
+      return nodeId.length > 8 ? nodeId.slice(-8) : nodeId
+    }
+
+    /**
+     * Paired nodes in menu order: online first, original snapshot order within
+     * each group. The original index keeps the list from jumping between
+     * refreshes.
+     */
+    function menuNodes(data) {
+      return pairedNodes(data)
+        .map((node, index) => ({ node, index }))
+        .sort((left, right) =>
+          (Number(right.node.online === true) - Number(left.node.online === true)) || left.index - right.index)
+        .map(entry => entry.node)
+    }
+
+    /** Case-insensitive query match against the display name and the node id. */
+    function nodeMatchesQuery(node, query) {
+      if (query.length === 0) return true
+      const needle = query.toLowerCase()
+      const name = typeof node.name === 'string' ? node.name : ''
+      return name.toLowerCase().includes(needle) || node.node_id.toLowerCase().includes(needle)
+    }
+
     /** Absolute channel URL shown in the pairing dialog. */
     function channelUrl(channelPath) {
       const path = typeof channelPath === 'string' && channelPath.length > 0 ? channelPath : '/remote-nodes/channel'
@@ -568,6 +626,74 @@ window.__ModuleLoader__.load({
           pairBegin: () => mutate(PAIR_BEGIN_URL, {}),
           rename: (nodeId, name) => mutate(RENAME_URL, { node_id: nodeId, name }),
           deleteDevice: nodeId => mutate(DELETE_URL, { node_id: nodeId }),
+        },
+      }
+    }
+
+    // ------------------------------------------------------- input trigger
+
+    /**
+     * The optional `@` trigger source. Candidates come from the shared console
+     * store's snapshot (paired, not revoked, online first) and read the same
+     * owner-only state route the panel polls; this source never opens a node
+     * connection. A pick inserts the canonical node mention and stores only
+     * the node id as `ref`; the display name is shown by the chip.
+     */
+    function createNodeSource(t, store) {
+      /** Current label for a node; the node id when the row is gone. */
+      const labelOf = nodeId => findNode(store.getSnapshot().data, nodeId)?.name ?? null
+
+      return {
+        trigger: '@',
+        name: INPUT_SOURCE_NAME,
+        // After the native `@file`/`@session` group; the section title carries
+        // the localized group label instead of the untranslated source name.
+        order: 10,
+        showGroupTitle: false,
+        async candidates(_session, request) {
+          const snapshot = store.getSnapshot()
+          if (snapshot.data === null || Date.now() - snapshot.updatedAt >= POLL_MS) {
+            // First open or a stale snapshot: read the owner state route once
+            // so the menu reflects the current connections. The shared store
+            // deduplicates concurrent refreshes.
+            await store.refresh()
+          }
+          if (request.signal?.aborted === true) return []
+          const query = request.query.trim()
+          return menuNodes(store.getSnapshot().data)
+            .filter(node => nodeMatchesQuery(node, query))
+            .map(node => {
+              const label = node.name ?? node.node_id
+              return {
+                name: node.node_id,
+                label,
+                description: t('ref.description', {
+                  status: nodeStatus(t, node).text,
+                  id: shortNodeId(node.node_id),
+                }),
+                icon: IconMonitor,
+                section: t('ref.section'),
+                value: node.node_id,
+              }
+            })
+        },
+        onPick({ candidate }) {
+          const nodeId = candidate.value ?? candidate.name
+          const label = labelOf(nodeId) ?? candidate.label ?? nodeId
+          return {
+            insert: {
+              source: INPUT_SOURCE_NAME,
+              ref: nodeId,
+              label,
+              clipboardText: nodeMention(nodeId, label),
+            },
+          }
+        },
+        codec: {
+          // Both projections are the Host's canonical mention; the label is
+          // display-only and never participates in identity.
+          clipboardText: ref => nodeMention(ref, labelOf(ref) ?? ref),
+          serialize: ref => Promise.resolve(nodeMention(ref, labelOf(ref) ?? ref)),
         },
       }
     }
@@ -1266,6 +1392,18 @@ window.__ModuleLoader__.load({
 
       ctx.effect(() => () => store.dispose(), 'remote-nodes: console store')
 
+      // The `@` menu is an optional Client service: a page without it keeps
+      // the panel, the dock and the console store, and simply has no node
+      // candidates. Registration and its cleanup live in this effect.
+      if (typeof ctx.inject === 'function') ctx.inject(['inputTriggers'], inputCtx => {
+        const inputTriggers = inputCtx.inputTriggers ?? inputCtx.get?.('inputTriggers')
+        if (inputTriggers === undefined || typeof inputTriggers.registerSource !== 'function') return
+        inputCtx.effect(
+          () => inputTriggers.registerSource(createNodeSource(t, store)),
+          'remote-nodes: @ node source',
+        )
+      })
+
       // Left column entry; the same id addresses the main-panel page.
       ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
         name: 'sidebar.panellist',
@@ -1315,8 +1453,15 @@ window.__ModuleLoader__.load({
         countdownText,
         activityTags,
         nodeStatus,
+        findNode,
+        escapeMentionLabel,
+        nodeMention,
+        shortNodeId,
+        menuNodes,
+        nodeMatchesQuery,
         channelUrl,
         createConsoleStore,
+        createNodeSource,
       },
     }
   },

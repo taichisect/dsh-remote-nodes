@@ -8,7 +8,9 @@ namespace DshRemoteNode.Pools;
 /// <summary>Asynchronous filesystem operations (docs/protocol.md 4.2).</summary>
 public sealed class FilePool
 {
-    private const int MaxReadBytes = 8 * 1024 * 1024;
+    // Keep one serialized result below the channel's 1 MiB complete-message
+    // cap even when JSON escaping expands decoded text.
+    private const int MaxReadBytes = 128 * 1024;
     private const int DefaultListEntries = 1000;
     private const int SearchFileCap = 1024 * 1024;
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(2);

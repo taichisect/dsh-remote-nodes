@@ -83,10 +83,10 @@ Chrome 扩展只向本机节点应用提供浏览器能力。
   "token": "<base64url secret>",
   "instance_id": "<instance id the node was paired with>",
   "node_run_id": "run_<random hex>",
-  "app": "DshRemoteNode/1.0.0",
+  "app": "DshRemoteNode/1.1.0",
   "os": "Windows 10.0.19045",
   "name": "DESKTOP-01",
-  "capabilities": ["shell", "fs", "browser", "desktop"],
+  "capabilities": ["shell", "fs", "browser", "desktop", "file_transfer"],
   "browser": { "bridge_port": 47831, "extension_connected": true },
   "elevated": true,
   "state": "connected",
@@ -105,10 +105,10 @@ Chrome 扩展只向本机节点应用提供浏览器能力。
   "mode": "pair",
   "pairing_code": "ABCD-EFGH",
   "node_run_id": "run_<random hex>",
-  "app": "DshRemoteNode/1.0.0",
+  "app": "DshRemoteNode/1.1.0",
   "os": "Windows 10.0.19045",
   "name": "DESKTOP-01",
-  "capabilities": ["shell", "fs", "browser", "desktop"],
+  "capabilities": ["shell", "fs", "browser", "desktop", "file_transfer"],
   "browser": { "bridge_port": 47831, "extension_connected": false },
   "elevated": true,
   "state": "connected",
@@ -212,6 +212,13 @@ TTL 10 分钟），即使连接断开也保留。Host 会在宽限期内（默�
 - 有外部可见副作用的操作在双方都绝不会被重放。
 - Shell 输出不参与 probe；它位于 shell 读取缓冲区中，DSH 会话重新建立 shell 句柄后
   通过 `shell.read` / `shell.result` 获取。
+- 大数据结果不进入通用结果缓存。节点对请求执行中的重复 `request_id` 不得再次分派；
+  已完成的大数据结果只保留有界 tombstone，probe 将其报告为 `unknown`，调用方必须用
+  相应资源状态（例如 `fs.transfer.status`）恢复。小型控制结果仍按条数、总字节和 TTL
+  缓存。
+- 节点将 `probe_result` 按完整 JSON 帧的实际 UTF-8 字节拆成多帧发送；同一批 id 必须
+  恰好出现在一个 result 或 unknown 列表中。Host 可以接收同一 probe 的多个
+  `probe_result`。中途断线时，未结算 id 在下次重连后继续 probe。
 
 ### 3.6 `host_state`（host → node，hello_ok 之后及状态变化时）
 
@@ -301,8 +308,10 @@ Host 每 `heartbeat_ms` 发送一次 `ping`；节点用相同 nonce 回复 `pong
 是原子的。
 
 - `fs.read` — `{ path, offset?, max_bytes?, encoding? }` → `{ path, data, encoding, eof, size }`
-  （`encoding` 默认 `utf-8`，二进制可用 `base64`）
+  （`encoding` 默认 `utf-8`，二进制可用 `base64`；单次 `max_bytes` 上限为 131072，
+  不能作为大文件传输通道）
 - `fs.write` — `{ path, data, encoding?, append?, create_dirs? }` → `{ path, bytes_written }`
+  （单次 `data` JSON 字符串上限 131072 字符；大文件走 `fs.transfer.*`）
 - `fs.list` — `{ path, recursive?, max_entries? }` → `{ path, entries: [ { name, path, type: "file"|"dir"|"symlink"|"other", size, mtime_ms } ], truncated }`
 - `fs.stat` — `{ path }` → `{ path, type, size, mtime_ms, created_ms, attributes }`
 - `fs.mkdir` — `{ path, recursive? }` → `{ path, created }`
@@ -363,16 +372,84 @@ Host 每 `heartbeat_ms` 发送一次 `ping`；节点用相同 nonce 回复 `pong
 ### 4.5 节点控制（`node.*`）
 
 - `node.info` — `{}` → `{ node_id, node_run_id, app_version, os, elevated, autostart, uptime_ms, tray_state, bridges, browser, capabilities }`
-- `node.resources` — `{}` → `{ shells: [...], tasks: [...], browsers: [...], sessions: [...], desktop_lock: { held, session_id?, request_id?, op?, since_ms? } }`
+- `node.resources` — `{}` → `{ shells: [...], tasks: [...], browsers: [...], sessions: [...], transfers: [ { transfer_id, session_id, direction, status, path, size, next_offset, started_at_ms } ], desktop_lock: { held, session_id?, request_id?, op?, since_ms? } }`
+  （传输只列元数据，不包含文件内容）
 - `node.cancel` — `{ request_id }` → `{ cancelled }`
   （只取消支持取消的操作；shell 命令通过 `shell.signal` / `shell.close` 停止）
-- `node.release` — `{ scope: "all"|"shell"|"browser"|"fs"|"desktop", id? }` → `{ released: { shells, tabs, tasks } }`
+- `node.release` — `{ scope: "all"|"shell"|"browser"|"fs"|"desktop", id? }` → `{ released: { shells, tabs, tasks, transfers } }`
+  （`fs`/`all` 会取消当前会话未完成的传输并删除未发布临时文件）
 - 节点退出通知是 **notify**，不是 request：断开前节点发送
   `{ "v":1, "type":"notify", "kind":"going_offline", "reason":"user_exit"|"suspend"|"unpair" }`。
   Host 立即把节点标记为离线，并把未完成请求结算为 `unknown`（而不是失败）。
   协议 v1 没有 `node.going_offline` 请求 op。
 
-### 4.6 错误对象
+### 4.6 单文件传输（`fs.transfer.*`）
+
+文件传输始终按一个普通文件处理，目标路径必须是远端驱动器绝对 Windows 路径；首版拒绝
+UNC、设备路径和 alternate data stream。传输由 Host 编排，两个方向都使用固定大小的
+顺序块；块内容只出现在 `fs.transfer.read/write` 的线路结果中，不进入 Agent 工具结果或
+日志。
+
+公共字段：
+
+- `transfer_id` 由 Host 生成，格式 `xfr_<随机标识>`；节点把它绑定到
+  `dsh_session_id`、节点当前 `node_run_id`、方向、路径和大小。
+- `sha256` 是小写十六进制 SHA-256。
+- 所有偏移和大小都是非负安全整数；`offset` 必须严格等于节点当前 `next_offset`。
+- 数据块结果属于 bulk：节点不缓存内容；完成后仅保留 tombstone，probe 将该请求报告为
+  `unknown`。Host 必须查询 `fs.transfer.status` 后从未确认的 offset 恢复。
+- 同一块按 `(transfer_id, offset, sha256)` 幂等。完全相同内容返回原 ack 且不重写；
+  同 offset 不同内容返回 `chunk_conflict`；缺口或重叠返回当前 `next_offset`，不得截断重来。
+
+`fs.transfer.begin` — `params: { direction: "send"|"receive", transfer_id, path, size?, overwrite?, create_dirs? }`
+
+- `send`：节点读取 `path`。`size` 忽略；节点打开一次稳定源句柄，返回实际大小。
+- `receive`：节点准备接收 `size` 字节。目标默认不得已存在；`overwrite: true` 显式允许
+  最终替换。临时文件必须位于目标同卷，提交前绝不发布。
+- 返回 `{ transfer_id, direction, path, status, size, next_offset: 0 }`。
+- 同一 `transfer_id` 重复 begin 必须返回同一状态，不得重置已接收数据。
+
+`fs.transfer.write`（仅 receive）— `params: { transfer_id, offset, data_b64, sha256 }`
+
+- 返回 `{ transfer_id, offset, bytes, next_offset, duplicate }`。
+- 写入前校验 base64、块摘要、offset 和声明总大小；数据结果不缓存。
+
+`fs.transfer.read`（仅 send）— `params: { transfer_id, offset, max_bytes }`
+
+- 返回 `{ transfer_id, offset, data_b64, sha256, bytes, eof, next_offset, total_size }`。
+- `max_bytes` 和 Host 的块大小建议为 262144 字节，完整 JSON 帧必须小于 1 MiB。
+- 节点从 begin 打开的同一句柄顺序读取，不按路径重新打开。数据结果不缓存。
+- 节点为每个 send 传输保留最近一块（最多 256 KiB）。如果该块的结果在链路上丢失，Host 查询
+  status 后可以用**新 request_id** 再次请求同一个 `offset`，节点返回同一块且不推进
+  `next_offset`、不重复累计摘要；更早的 offset 仍返回 `chunk_gap`。
+
+`fs.transfer.commit` — `params: { transfer_id, size, sha256 }`
+
+- `receive`：节点校验累计长度和整文件摘要，在 commit 点重新检查覆盖规则，然后原子发布。
+- `send`：节点确认源句柄已读到 EOF，校验源文件在传输期间没有被替换或修改，并返回
+  实际发送摘要；Host 只有收到相同摘要后才发布本地临时文件。
+- 返回 `{ transfer_id, status: "completed", path, size, sha256 }`。
+- commit 是单-flight；重复 commit 返回同一终态。结果无法确认时必须报告 `unknown`，
+  调用方不得自动重新 commit。
+
+`fs.transfer.status` — `params: { transfer_id }`
+
+- 返回 `{ transfer_id, direction, status, path, size, next_offset, total_size?, sha256?, error? }`。
+- `status` 取值：`receiving`、`sending`、`committing`、`completed`、`failed`、`aborted`。
+- 状态绑定创建它的 DSH 会话；其他会话查询返回 `transfer_not_found`。
+- 节点重启后状态消失。Host 必须把此前未完成的传输结算为 `unknown`。
+
+`fs.transfer.abort` — `params: { transfer_id }`
+
+- 关闭句柄并删除未发布临时文件。已 completed 的传输返回 completed，不得删除已发布文件。
+- 重复 abort 返回同一终态。
+
+限制：每会话最多一个进行中的传输，每节点最多两个；同一传输同一时刻只有一个未确认
+块。节点和 Host 都限制单文件大小、会话暂存字节和完成状态保留时间。进行中的传输在
+长时间没有任何块活动后会超时并清理，避免断线后永久占用名额。超出配额返回
+`quota_exceeded`，不分配完整文件内存。
+
+### 4.7 错误对象
 
 ```json
 { "code": "shell_not_found", "message": "no shell with this id in the current session" }
@@ -381,7 +458,10 @@ Host 每 `heartbeat_ms` 发送一次 `ping`；节点用相同 nonce 回复 `pong
 错误码：`bad_request`、`unknown_op`、`unknown_session`、`not_found`、`shell_busy`、
 `shell_not_found`、`tab_busy`、`tab_not_found`、`browser_unavailable`、
 `extension_unavailable`、`session_locked`、`desktop_busy`、`desktop_unavailable`、
-`access_denied`、`io_error`、`timeout`、`not_supported`、`internal`。
+`access_denied`、`io_error`、`timeout`、`not_supported`、`internal`、`unknown`、
+`transfer_busy`、`transfer_not_found`、`chunk_conflict`、`chunk_gap`、
+`size_mismatch`、`hash_mismatch`、`source_changed`、`target_changed`、
+`quota_exceeded`、`payload_too_large`。
 
 ## 5. 配对流程
 
@@ -416,8 +496,8 @@ Host：校验配对码（单次使用），签发 node_id + token，保存哈希
       "name": "DESKTOP-01",
       "token_sha256": "<hex>",
       "platform": "Windows 10.0.19045",
-      "app_version": "DshRemoteNode/1.0.0",
-      "capabilities": ["shell", "fs", "browser", "desktop"],
+      "app_version": "DshRemoteNode/1.1.0",
+      "capabilities": ["shell", "fs", "browser", "desktop", "file_transfer"],
       "created_at_ms": 1760000000000,
       "last_seen_ms": 1760000000000,
       "last_run_id": "run_...",
@@ -495,11 +575,19 @@ Host：校验配对码（单次使用），签发 node_id + token，保存哈希
   本机托盘资源面板或节点退出来关闭。
 - 会话 id 在 DSH 重连和节点重连后保持不变；节点进程启动或唤醒时 `node_run_id` 变化，
   使所有旧资源句柄失效。
+- Host 可以在用户消息中识别节点引用。canonical 形式是
+  `@[<label>](dsh-remote-node:<node_id>)`，identity 只取 `node_id`，label 不参与解析。
+  Host 只在当前用户轮次的直接消息中解析引用，并在同轮工具调用执行前按
+  `exec.rootCallId` 对应 `tool/call` 的 `turn/step` 复核。`@名称` 普通文本不绑定节点。
+- 一个当前轮次引用可以填充省略的 `node_id`；显式参数与引用不一致时，Host 必须在派发前
+  以 `node_selection_conflict` 拒绝。多个不同引用不设默认节点；省略目标时返回
+  `node_selection_ambiguous`，显式参数只能选择引用集合中的节点。删除、改名、release
+  等破坏性操作仍要求显式 `node_id`。
 
 ## 9. 工具面（Host 插件）
 
-工具名使用 `remote_` 前缀，绝不把 `node_id` 当作会话 id 暴露：模型在每次调用时显式选择
-目标节点。
+工具名使用 `remote_` 前缀，绝不把 `node_id` 当作会话 id 暴露。普通远程操作可以省略
+`node_id`，由当前轮次的结构化 `@节点` 引用解析；没有引用时仍必须显式提供。
 
 | 工具 | 用途 |
 |---|---|
@@ -508,18 +596,22 @@ Host：校验配对码（单次使用），签发 node_id + token，保存哈希
 | `remote_node_admin` | `pair_begin`（生成一次性配对码）、`rename`、`delete`（删除设备与凭据，不保留归档） |
 | `remote_shell` | 在持久 cmd.exe shell 上执行 `open`、`exec`、`read`、`result`、`write`、`signal`、`list`、`close` |
 | `remote_fs` | `read`、`write`、`list`、`stat`、`mkdir`、`move`、`delete`、`search` |
+| `remote_file_transfer` | `push`、`pull`、`status`、`cancel`；在 DSH 本地路径与节点绝对路径之间传输单个普通文件 |
 | `remote_browser` | 通过节点的 Chrome 扩展桥执行 `status`、`ensure`、`tabs`、`open`、`close`、`navigate`、`snapshot`、`click`、`type`、`key`、`eval`、`screenshot`、`wait` |
 | `remote_desktop_screenshot` | 以图片附件形式返回桌面截图 |
 | `remote_desktop` | `click`、`move`、`type`、`key`、`scroll`、`windows`、`focus`、`state` |
-| `remote_node_resources` | 查看活跃 shell/任务/标签页与桌面锁 |
-| `remote_node_release` | 关闭节点上的单个资源或全部资源 |
+| `remote_node_resources` | 查看活跃 shell/任务/标签页、传输与桌面锁 |
+| `remote_node_release` | 关闭节点上的单个资源或全部资源；`fs` scope 同时取消该会话的未完成传输 |
 
 结果约定：每个工具都返回一个 JSON 对象，至少包含 `node_id`，以及 op 结果或 `error`
-对象。只有 DSH 侧问题（未知节点、节点离线、超时）才让工具调用失败（抛错）；节点侧
-op 错误以 `ok: false` 返回在结果值中，便于模型推理。连接在宽限期后丢失的请求返回
-`status: "unknown"`（绝不静默重试）。
+对象。只有 DSH 侧问题（未知节点、节点离线、超时、目标选择冲突）才让工具调用失败
+（抛错）；节点侧 op 错误以 `ok: false` 返回在结果值中，便于模型推理。连接在宽限期后
+丢失的请求返回 `status: "unknown"`（绝不静默重试）。`remote_file_transfer` 只返回
+路径、大小、进度、摘要和状态，不返回文件内容。
 
 ## 10. 版本
 
 - `v` 是协议版本（当前为 1）。新增可选字段和新 op 向前兼容；不兼容改动会提升 `v`。
+- 文件传输通过节点 capability `file_transfer` 协商。旧节点没有该能力时，Host 在发送
+  `fs.transfer.*` 前返回清晰错误；不会把 `unknown_op` 当作传输失败重试。
 - 节点上报 `app` 版本；当节点需要升级时，Host 会在 `hello_ok` 中返回 `min_app`。

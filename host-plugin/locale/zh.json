@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "远程节点",
-    "description": "把 Windows 电脑通过一条出站 WebSocket 配对到本 DSH 实例，并为 Agent 提供每台电脑上的 Shell、文件、Chrome 浏览器和桌面工具。",
+    "description": "把 Windows 电脑通过一条出站 WebSocket 配对到本 DSH 实例，并为 Agent 提供每台电脑上的 Shell、文件传输、Chrome 浏览器和桌面工具。",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -14,11 +14,13 @@ import { Registry, defaultStateFile } from './lib/registry.js'
 import { ChannelServer } from './lib/channel.js'
 import { RemoteNodesController } from './lib/controller.js'
 import { createRemoteTools } from './lib/tools.js'
+import { createNodeTargetResolver, installNodeReferenceContext } from './lib/node-refs.js'
+import { createTransferManager } from './lib/transfer.js'
 import { createAdminApi, STATE_PATH, PAIR_BEGIN_PATH, RENAME_PATH, DELETE_PATH } from './lib/admin-api.js'
 import { isValidChannelPath, DEFAULT_RECONNECT_GRACE_MS, DEFAULT_MAX_PENDING_PER_SESSION } from './lib/protocol.js'
 
 export const name = 'remote-nodes'
-export const inject = ['tools', 'webServer']
+export const inject = ['tools', 'webServer', 'workingDirectory', 'sandboxPolicy']
 
 /** Config keys accepted by the patch row (all optional). */
 const SUPPORTED_CONFIG_KEYS = new Set(['channelPath', 'reconnectGraceMs', 'maxPendingPerSession', 'stateFile'])
@@ -161,13 +163,29 @@ export function apply(ctx, config) {
     }
   }, 'remote-nodes.admin-api')
 
-  // 3) Agent tools.
-  const tools = createRemoteTools({ controller, ctx })
+  // 3) Structured @node references. The pre-step listener records the
+  // current turn's selection as normal sourced user context; the tool resolver
+  // turns that selection into an omitted node_id or rejects a conflict before
+  // any request reaches a node.
+  ctx.effect(
+    () => installNodeReferenceContext(ctx, { registry, logger }),
+    'remote-nodes.node-references',
+  )
+  const nodeTargets = createNodeTargetResolver({ controller })
+  const transferManager = createTransferManager({ controller, ctx, logger })
+
+  // 4) Agent tools.
+  const tools = createRemoteTools({
+    controller,
+    ctx,
+    resolveNodeId: (exec, explicitNodeId) => nodeTargets.resolve(exec, { node_id: explicitNodeId }),
+    transferManager,
+  })
   for (const tool of tools) {
     ctx.effect(() => ctx.tools.register(tool), `remote-nodes.tool(${tool.name})`)
   }
 
-  // 4) Load persisted state and announce readiness.
+  // 5) Load persisted state and announce readiness.
   void registry.ready.then(() => {
     const nodeCount = registry.listNodes().length
     logger.info?.(`remote-nodes: ready — instance ${registry.instanceId}, ${nodeCount} paired node(s), ${tools.length} remote tools`)
@@ -175,7 +193,7 @@ export function apply(ctx, config) {
     logger.error?.(`remote-nodes: failed to load the node registry: ${error?.message ?? error}`)
   })
 
-  // 5) Teardown: settle pending requests, close sockets, flush the registry.
+  // 6) Teardown: settle pending requests, close sockets, flush the registry.
   ctx.effect(() => () => {
     try {
       controller.dispose()

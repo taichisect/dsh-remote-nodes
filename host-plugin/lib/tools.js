@@ -26,6 +26,7 @@ export const REMOTE_TOOL_NAMES = Object.freeze([
   'remote_node_admin',
   'remote_shell',
   'remote_fs',
+  'remote_file_transfer',
   'remote_browser',
   'remote_desktop_screenshot',
   'remote_desktop',
@@ -38,6 +39,12 @@ const OPEN_OUTPUT_SCHEMA = Object.freeze({ type: 'object', additionalProperties:
 
 /** Controller bound by {@link createRemoteTools}; every execute closes over it. */
 let boundController = null
+
+/** Optional resolver that applies the current turn's structured @node selection. */
+let boundNodeResolver = null
+
+/** Host file-transfer manager (lib/transfer.js), bound by createRemoteTools. */
+let boundTransferManager = null
 
 /** Plugin context used for the optional attachment service. */
 let imageContext = {}
@@ -83,9 +90,25 @@ function sessionIdOf(exec) {
 function nodeIdOf(args, toolName) {
   const nodeId = args?.node_id
   if (typeof nodeId !== 'string' || nodeId.trim().length === 0) {
-    throw new Error(`${toolName}: "node_id" is required (call remote_node_list for node ids)`)
+    throw new Error(`${toolName}: "node_id" is required (call remote_node_list for node ids; a structured @node choice from this turn may supply it)`)
   }
   return nodeId
+}
+
+/**
+ * Resolve the target node for a normal remote operation. The explicit argument
+ * wins only when no structured selection exists; node-refs.js rejects a
+ * disagreement before anything reaches the channel.
+ */
+async function executionNodeId(exec, explicitNodeId, toolName) {
+  if (typeof boundNodeResolver === 'function') {
+    const resolved = await boundNodeResolver(exec, explicitNodeId)
+    if (typeof resolved === 'string' && resolved.length > 0) return resolved
+    if (resolved !== null && typeof resolved === 'object' && typeof resolved.nodeId === 'string' && resolved.nodeId.length > 0) {
+      return resolved.nodeId
+    }
+  }
+  return nodeIdOf({ node_id: explicitNodeId }, toolName)
 }
 
 /** Build a JSON Schema for one tool's parameters. */
@@ -243,7 +266,7 @@ function output(render = renderJson) {
 
 const NODE_ID_PARAM = {
   type: 'string',
-  description: 'Target node id from remote_node_list.',
+  description: 'Target node id from remote_node_list. Optional only when this user turn contains one structured @node reference; otherwise required.',
   maxLength: 80,
 }
 
@@ -288,9 +311,9 @@ const FS_PARAMS = {
   ),
   path: { type: 'string', description: 'Absolute Windows path on the node.' },
   offset: { type: 'integer', min: 0, description: 'Byte offset to start reading from (action "read").' },
-  max_bytes: { type: 'integer', min: 1, max: 10485760, description: 'Maximum bytes to read (action "read") or directory entries (action "list").' },
+  max_bytes: { type: 'integer', min: 1, max: 131072, description: 'Maximum bytes to read (action "read", max 131072 to stay within one channel frame) or directory entries (action "list").' },
   encoding: { type: 'string', enum: ['utf-8', 'base64'], description: '"utf-8" (default) or "base64" for binary content.' },
-  data: { type: 'string', description: 'Content to write (action "write").' },
+  data: { type: 'string', maxLength: 131072, description: 'Content to write (action "write"; at most 131072 characters, use remote_file_transfer for larger files).' },
   append: { type: 'boolean', description: 'Append instead of overwrite (action "write").' },
   create_dirs: { type: 'boolean', description: 'Create missing parent directories (action "write").' },
   recursive: { type: 'boolean', description: 'Recurse into subdirectories (actions "list"/"delete"/"mkdir").' },
@@ -312,6 +335,26 @@ const FS_REQUIRED = {
   move: ['from', 'to'],
   delete: ['path'],
   search: ['path', 'pattern'],
+}
+
+const TRANSFER_PARAMS = {
+  node_id: NODE_ID_PARAM,
+  action: actionParam(
+    ['push', 'pull', 'status', 'cancel'],
+    'push: copy a local file to the node (local_path, remote_path). pull: copy a node file to the local workspace (remote_path, local_path). status/cancel: inspect or cancel one transfer by transfer_id.',
+  ),
+  local_path: { type: 'string', description: 'Local DSH path, confined to the session workspace and additional writable roots. Relative paths use the calling session working directory.' },
+  remote_path: { type: 'string', description: 'Drive-absolute Windows file path on the target node; UNC, device paths and alternate data streams are rejected.' },
+  transfer_id: { type: 'string', description: 'Transfer id returned by an earlier push or pull.' },
+  overwrite: { type: 'boolean', description: 'Replace an existing destination; default false.' },
+  create_dirs: { type: 'boolean', description: 'Create missing local parent directories for pull; default false.' },
+}
+
+const TRANSFER_REQUIRED = {
+  push: ['local_path', 'remote_path'],
+  pull: ['remote_path', 'local_path'],
+  status: ['transfer_id'],
+  cancel: ['transfer_id'],
 }
 
 const BROWSER_PARAMS = {
@@ -431,15 +474,15 @@ function createActionTool({
     name,
     description,
     timeoutMs: toolTimeoutMs,
-    parameters: buildParamsSchema(params, ['node_id', 'action']),
+    parameters: buildParamsSchema(params, ['action']),
     output: output(render),
     async execute(args, exec) {
       const sessionId = sessionIdOf(exec)
       const values = readParams(name, args, params)
-      if (values.node_id === undefined) throw new Error(`${name}: "node_id" is required (call remote_node_list for node ids)`)
       if (values.action === undefined) throw new Error(`${name}: "action" is required`)
       requireForAction(name, values.action, values, requiredByAction)
-      const { node_id: nodeId, action, ...rest } = values
+      const { node_id: explicitNodeId, action, ...rest } = values
+      const nodeId = await executionNodeId(exec, explicitNodeId, name)
       const request = buildRequest(action, rest)
       const timeout = typeof timeoutMs === 'function' ? timeoutMs(action, rest) : timeoutMs
       const outcome = await controllerRequest(exec, nodeId, sessionId, request, timeout)
@@ -503,11 +546,12 @@ function createNodeStatusTool() {
   return {
     name: 'remote_node_status',
     description: 'Show one remote node\'s connection state, run id, capabilities, browser bridge, desktop state, pending requests and last-seen time, plus a resource snapshot (shells, tasks, tabs and desktop lock) when the node is online. Use it to diagnose a node that is offline, disconnected or misbehaving.',
-    parameters: buildParamsSchema({ node_id: NODE_ID_PARAM }, ['node_id']),
+    parameters: buildParamsSchema({ node_id: NODE_ID_PARAM }, []),
     output: output(renderJson),
     async execute(args, exec) {
       const sessionId = sessionIdOf(exec)
-      const nodeId = nodeIdOf(args, 'remote_node_status')
+      const values = readParams('remote_node_status', args, { node_id: NODE_ID_PARAM })
+      const nodeId = await executionNodeId(exec, values.node_id, 'remote_node_status')
       const status = await boundController.statusOf(nodeId)
       const value = { node_id: nodeId, ok: true, ...status }
       if (status.online === true) {
@@ -645,6 +689,42 @@ function createFsTool() {
   })
 }
 
+/** Refuse a transfer before sending when an online older node lacks the op. */
+async function requireFileTransferCapability(nodeId) {
+  const listing = await boundController.listNodes()
+  const node = listing.nodes.find(entry => entry.node_id === nodeId)
+  if (node === undefined || node.online !== true) return
+  if (Array.isArray(node.capabilities) && !node.capabilities.includes('file_transfer')) {
+    throw new Error(`node "${nodeId}" does not support file transfer; update the Windows node app and reconnect`)
+  }
+}
+
+/** `remote_file_transfer` */
+function createFileTransferTool() {
+  return {
+    name: 'remote_file_transfer',
+    description: 'Copy one regular file between the DSH workspace and a remote Windows node. push copies local_path to the node remote_path; pull copies the node remote_path to local_path. Content is streamed in bounded chunks by the Host and never enters the tool result. Both sides use a temporary file plus length and SHA-256 verification before atomic publication. The destination is never overwritten unless overwrite is true. status and cancel use the transfer_id returned by a transfer. Interrupted or unconfirmed operations report status "unknown"; never retry a commit blindly.',
+    parameters: buildParamsSchema(TRANSFER_PARAMS, ['action']),
+    output: output(renderJson),
+    timeoutMs: 24 * 60 * 60 * 1000,
+    async execute(args, exec) {
+      sessionIdOf(exec)
+      const values = readParams('remote_file_transfer', args, TRANSFER_PARAMS)
+      if (values.action === undefined) throw new Error('remote_file_transfer: "action" is required')
+      requireForAction('remote_file_transfer', values.action, values, TRANSFER_REQUIRED)
+      if (boundTransferManager === null) throw new Error('remote_file_transfer is unavailable: transfer manager is not attached')
+      const nodeId = await executionNodeId(exec, values.node_id, 'remote_file_transfer')
+      await requireFileTransferCapability(nodeId)
+      const { node_id: _ignored, ...rest } = values
+      const value = await boundTransferManager.execute(exec, { ...rest, node_id: nodeId })
+      if (value !== null && typeof value === 'object' && value.node_id === undefined) {
+        return { node_id: nodeId, ...value }
+      }
+      return value
+    },
+  }
+}
+
 /** `remote_browser` */
 function createBrowserTool() {
   return createActionTool({
@@ -707,13 +787,13 @@ function createDesktopScreenshotTool() {
   return {
     name: 'remote_desktop_screenshot',
     description: 'Capture the remote Windows desktop as an attached image. Requires an interactive logged-in desktop; when the Windows session is locked the result reports session_locked. Screenshots do not take the single-operation desktop lock. Prefer format "jpeg" with quality on large screens, because very large PNGs may exceed the attachment limits.',
-    parameters: buildParamsSchema(SCREENSHOT_PARAMS, ['node_id']),
+    parameters: buildParamsSchema(SCREENSHOT_PARAMS, []),
     output: output((_args, value) => renderImageValue(value, describeImage(value, 'Desktop screenshot'))),
     timeoutMs: 60000,
     async execute(args, exec) {
       const sessionId = sessionIdOf(exec)
       const values = readParams('remote_desktop_screenshot', args, SCREENSHOT_PARAMS)
-      const nodeId = nodeIdOf(args, 'remote_desktop_screenshot')
+      const nodeId = await executionNodeId(exec, values.node_id, 'remote_desktop_screenshot')
       const outcome = await controllerRequest(
         exec,
         nodeId,
@@ -772,13 +852,14 @@ function createDesktopTool() {
 function createNodeResourcesTool() {
   return {
     name: 'remote_node_resources',
-    description: 'List a remote node\'s active resources: shells, running tasks, browser instances/tabs, known DSH sessions and the desktop lock. Use it before releasing resources or to understand why an operation reports busy.',
-    parameters: buildParamsSchema({ node_id: NODE_ID_PARAM }, ['node_id']),
+    description: 'List a remote node\'s active resources: shells, running tasks, file transfers, browser instances/tabs, known DSH sessions and the desktop lock. Use it before releasing resources or to understand why an operation reports busy.',
+    parameters: buildParamsSchema({ node_id: NODE_ID_PARAM }, []),
     output: output(renderJson),
     timeoutMs: 40000,
     async execute(args, exec) {
       const sessionId = sessionIdOf(exec)
-      const nodeId = nodeIdOf(args, 'remote_node_resources')
+      const values = readParams('remote_node_resources', args, { node_id: NODE_ID_PARAM })
+      const nodeId = await executionNodeId(exec, values.node_id, 'remote_node_resources')
       const outcome = await boundController.resources(nodeId, sessionId, {
         signal: exec.signal,
         timeoutMs: 30000,
@@ -792,7 +873,7 @@ function createNodeResourcesTool() {
 function createNodeReleaseTool() {
   return {
     name: 'remote_node_release',
-    description: 'Release resources on a remote node. `scope: "all"` releases every shell, task, browser tab and desktop lock; `shell`, `browser`, `fs` or `desktop` limit it to one pool, optionally with a resource id. Destructive: node-created browser tabs/windows are closed and shells are terminated. Resources are not cleaned up automatically when a DSH session ends.',
+    description: 'Release resources on a remote node. `scope: "all"` releases every shell, active file transfer, browser tab and desktop lock; `shell`, `browser`, `fs` or `desktop` limit it to one pool, optionally with a resource id. Destructive: node-created browser tabs/windows are closed, shells are terminated, and active transfers are cancelled with their unpublished temporary files removed. Resources are not cleaned up automatically when a DSH session ends.',
     parameters: buildParamsSchema(RELEASE_PARAMS, ['node_id', 'scope']),
     output: output(renderJson),
     timeoutMs: 70000,
@@ -818,14 +899,18 @@ function createNodeReleaseTool() {
  * @param {{
  *   controller: import('./controller.js').RemoteNodesController,
  *   ctx: object,
+ *   resolveNodeId?: (exec: object, explicitNodeId?: string) => Promise<string|{nodeId:string}>,
+ *   transferManager?: { execute: (exec: object, args: object) => Promise<object> },
  * }} options
  * @returns {object[]} raw ToolDefinition objects
  */
-export function createRemoteTools({ controller, ctx }) {
+export function createRemoteTools({ controller, ctx, resolveNodeId, transferManager }) {
   if (!controller || typeof controller.request !== 'function') {
     throw new TypeError('createRemoteTools requires a RemoteNodesController')
   }
   boundController = controller
+  boundNodeResolver = typeof resolveNodeId === 'function' ? resolveNodeId : null
+  boundTransferManager = typeof transferManager?.execute === 'function' ? transferManager : null
   imageContext = ctx ?? {}
   const tools = [
     createNodeListTool(),
@@ -833,6 +918,7 @@ export function createRemoteTools({ controller, ctx }) {
     createNodeAdminTool(),
     createShellTool(),
     createFsTool(),
+    createFileTransferTool(),
     createBrowserTool(),
     createDesktopScreenshotTool(),
     createDesktopTool(),

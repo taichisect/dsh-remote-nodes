@@ -364,6 +364,50 @@ test('reconnect probing replays cached results and settles evicted ones as unkno
   assert.equal(unknownOutcome.error.code, 'unknown')
 })
 
+test('a reconnect probe may arrive in several bounded probe_result frames', async t => {
+  const host = await startHost({ reconnectGraceMs: 3000 })
+  t.after(() => host.close())
+  const paired = await pairNode(host, { nodeRunId: 'run_probe_batches' })
+  const held = []
+  paired.node.requestHandler = request => new Promise(resolve => held.push({ request, resolve }))
+  const first = host.channel.request(paired.nodeId, 'sess_1', 'shell.exec', { command: 'one' })
+  const second = host.channel.request(paired.nodeId, 'sess_1', 'shell.exec', { command: 'two' })
+  await waitFor(() => held.length === 2, { label: 'two requests delivered' })
+  const firstId = held[0].request.request_id
+  const secondId = held[1].request.request_id
+
+  await paired.node.close()
+  await waitFor(() => !host.channel.isOnline(paired.nodeId), { label: 'node offline' })
+  const reconnect = await TestNode.connect(host.url)
+  t.after(() => reconnect.close())
+  await reconnect.helloRegister({
+    nodeId: paired.nodeId,
+    token: paired.token,
+    instanceId: paired.instanceId,
+    nodeRunId: 'run_probe_batches',
+  })
+  const probe = await reconnect.nextType('probe')
+  assert.deepEqual(new Set(probe.request_ids), new Set([firstId, secondId]))
+
+  // A node budget-splits one probe into multiple frames. The host settles each
+  // id independently and accepts unknown in a later frame.
+  reconnect.send({
+    v: 1,
+    type: 'probe_result',
+    results: [okResult(firstId, { status: 'completed', output: 'one' })],
+    unknown: [],
+  })
+  reconnect.send({ v: 1, type: 'probe_result', results: [], unknown: [secondId] })
+
+  const firstOutcome = await first
+  assert.equal(firstOutcome.ok, true)
+  assert.equal(firstOutcome.result.output, 'one')
+  const secondOutcome = await second
+  assert.equal(secondOutcome.ok, false)
+  assert.equal(secondOutcome.status, 'unknown')
+  assert.equal(host.channel.isOnline(paired.nodeId), true)
+})
+
 test('pending requests fail with connection_lost after the reconnect grace expires', async t => {
   const host = await startHost({ reconnectGraceMs: 120 })
   t.after(() => host.close())

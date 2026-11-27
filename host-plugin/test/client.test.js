@@ -4,7 +4,8 @@
  * runs against a recording client context. Rendered React output is not
  * asserted here (the real page check covers that); this file covers the
  * registration contract, locale dictionaries, stylesheet lifecycle, pure
- * display helpers and the shared console store/mutations.
+ * display helpers, the shared console store/mutations, and the optional `@`
+ * node-reference source (candidates, codec, pick, cleanup and degradation).
  */
 
 import { test } from 'node:test'
@@ -76,11 +77,18 @@ const ReactStub = {
 const reactDomStub = { createPortal: node => node }
 const plugin = captured.factory(id => (id === 'react' ? ReactStub : reactDomStub))
 
-/** Recording client context standing in for the browser Cordis context. */
-function createClientContext() {
+/**
+ * Recording client context standing in for the browser Cordis context.
+ *
+ * `ctx.inject(deps, callback)` mirrors Cordis optional service injection: the
+ * callback runs only while every requested service exists. `inputTriggers` is
+ * absent unless requested, exactly like a page that predates that service.
+ */
+function createClientContext({ withInputTriggers = true } = {}) {
   const localeRegistrations = []
   const slotRegistrations = []
   const effects = []
+  const inputSources = []
   const translate = {}
   const ctx = {
     effect(fn, label) {
@@ -115,12 +123,27 @@ function createClientContext() {
     },
     layout: { selectPanel() {} },
   }
-  return { ctx, localeRegistrations, slotRegistrations, effects, translate }
+  if (withInputTriggers) {
+    ctx.inputTriggers = {
+      registerSource(source) {
+        const entry = { source, active: true }
+        inputSources.push(entry)
+        return () => {
+          entry.active = false
+        }
+      },
+    }
+  }
+  ctx.inject = (deps, callback) => {
+    if (typeof callback !== 'function' || deps.some(dependency => ctx[dependency] === undefined)) return undefined
+    return callback(ctx)
+  }
+  return { ctx, localeRegistrations, slotRegistrations, effects, translate, inputSources }
 }
 
 /** Activate the bundle against a fresh recording context. */
-function activate() {
-  const harness = createClientContext()
+function activate(options) {
+  const harness = createClientContext(options)
   plugin.apply(harness.ctx)
   return harness
 }
@@ -137,11 +160,57 @@ function makeTranslate(locale = 'zh') {
   }
 }
 
+/** One owner state payload with the given node rows. */
+function nodeState(nodes) {
+  return {
+    instance_id: 'inst_test',
+    channel_path: '/remote-nodes/channel',
+    nodes,
+    pairings: [],
+    now_ms: 1_700_000_000_000,
+  }
+}
+
+/** Answer every fetch with one owner state payload and record the requests. */
+function stubStateFetch(state) {
+  const requests = []
+  globalThis.fetch = async (url, init = {}) => {
+    requests.push({ url, method: init.method ?? 'GET' })
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return state
+      },
+    }
+  }
+  return requests
+}
+
+/** One candidate request as the trigger pipeline would build it. */
+function candidateRequest(query = '', signal = new AbortController().signal) {
+  return { query, quoted: false, position: 'inline', drilled: false, signal }
+}
+
+/** The apply-created console store, reached the way the panel gets it. */
+function storeOf(harness) {
+  return harness.slotRegistrations.find(entry => entry.options.name === 'conversation.composer.dock').options.inject().store
+}
+
+/** Run every recorded effect disposer in reverse (the unload order). */
+function unload(harness) {
+  for (const effect of [...harness.effects].reverse()) {
+    if (typeof effect.disposer === 'function') effect.disposer()
+  }
+}
+
 test('module loader id is the package name', () => {
   assert.equal(captured.id, 'dsh-remote-nodes')
 })
 
 test('plugin exports the client services it needs', () => {
+  // `inputTriggers` is optional and reached through ctx.inject, so the module
+  // never waits for (or loses the panel to) a page without the @ service.
   assert.deepEqual(plugin.inject, ['slots', 'locale', 'layout'])
   assert.equal(typeof plugin.apply, 'function')
 })
@@ -156,6 +225,9 @@ test('locale dictionaries cover both baseline locales with the same keys', () =>
   assert.deepEqual(zhKeys, enKeys)
   assert.equal(registration.dicts.zh['sidebar.label'], '远程节点')
   assert.equal(registration.dicts.en['sidebar.label'], 'Remote nodes')
+  assert.equal(registration.dicts.zh['ref.section'], '远程节点')
+  assert.equal(registration.dicts.en['ref.section'], 'Remote nodes')
+  assert.equal(registration.dicts.zh['ref.description'], '{status} · #{id}')
 })
 
 test('apply registers the sidebar entry, the main page and the composer pill', () => {
@@ -327,5 +399,196 @@ test('console store: a mutation failure carries the Host error code', async () =
     await assert.rejects(store.actions.deleteDevice('node_x'), error => error.code === 'unknown_node' && /unknown node/.test(error.message))
   } finally {
     store.dispose()
+  }
+})
+
+test('the @ source registers through inputTriggers and unloads with its effect', () => {
+  const harness = activate()
+  assert.equal(harness.inputSources.length, 1)
+  const entry = harness.inputSources[0]
+  const { source } = entry
+  assert.equal(source.trigger, '@')
+  assert.equal(source.name, 'remote-nodes')
+  // The native `@file`/`@session` source is named "reference"; never take it.
+  assert.notEqual(source.name, 'reference')
+  assert.equal(source.order, 10)
+  assert.equal(source.showGroupTitle, false)
+  assert.equal(typeof source.candidates, 'function')
+  assert.equal(typeof source.onPick, 'function')
+  assert.equal(typeof source.codec.clipboardText, 'function')
+  assert.equal(typeof source.codec.serialize, 'function')
+  // Typed `@name` text is neither decorated nor claimed: the source declares no
+  // lexicon, no space/enter adjudication hooks and no preview binding.
+  assert.equal(source.lexicon, undefined)
+  assert.equal(source.matchSpace, undefined)
+  assert.equal(source.matchEnter, undefined)
+  assert.equal(source.openReference, undefined)
+  unload(harness)
+  assert.equal(entry.active, false)
+})
+
+test('apply still provides the panel and dock without the optional inputTriggers service', () => {
+  const harness = activate({ withInputTriggers: false })
+  assert.deepEqual(harness.inputSources, [])
+  assert.deepEqual(
+    harness.slotRegistrations.map(entry => entry.options.name).sort(),
+    ['conversation.composer.dock', 'main', 'sidebar.panellist'],
+  )
+  // locale + stylesheet + console store; no @ source effect was created.
+  assert.deepEqual(harness.effects.map(effect => effect.label), [
+    'remote-nodes: locale dictionaries',
+    'remote-nodes: stylesheet',
+    'remote-nodes: console store',
+  ])
+  assert.equal(typeof storeOf(harness).refresh, 'function')
+  unload(harness)
+})
+
+test('@ candidates read the owner state route: paired only, online first, stable ids', async () => {
+  const state = nodeState([
+    { node_id: 'node_aaaaaaaaaaaaaaaa', name: 'Work PC', online: false, revoked: false },
+    { node_id: 'node_bbbbbbbbbbbbbbbb', name: 'Work PC', online: true, revoked: false },
+    { node_id: 'node_cccccccccccccccc', name: 'Old node', online: true, revoked: true },
+  ])
+  const requests = stubStateFetch(state)
+  const harness = activate()
+  try {
+    const { source } = harness.inputSources[0]
+    const session = { sessionId: 'session_test' }
+    const rows = await source.candidates(session, candidateRequest(''))
+    // One read of the existing owner API, no new connection or mutation.
+    assert.deepEqual(requests.map(request => `${request.method} ${request.url}`), [
+      'GET /remote-nodes-admin/state',
+    ])
+    assert.deepEqual(rows.map(row => row.value), [
+      'node_bbbbbbbbbbbbbbbb',
+      'node_aaaaaaaaaaaaaaaa',
+    ])
+    assert.deepEqual(rows.map(row => row.name), [
+      'node_bbbbbbbbbbbbbbbb',
+      'node_aaaaaaaaaaaaaaaa',
+    ])
+    assert.deepEqual(rows.map(row => row.label), ['Work PC', 'Work PC'])
+    assert.equal(rows[0].description, '已连接 · #bbbbbbbb')
+    assert.equal(rows[1].description, '离线 · #aaaaaaaa')
+    // Same display name stays distinguishable by the stable id and short id.
+    assert.notEqual(rows[0].name, rows[1].name)
+    assert.notEqual(rows[0].description, rows[1].description)
+    assert.equal(rows[0].section, '远程节点')
+    assert.equal(typeof rows[0].icon, 'function')
+    assert.equal(rows.every(row => row.value === row.name), true)
+
+    const byName = await source.candidates(session, candidateRequest('wOrK'))
+    assert.deepEqual(byName.map(row => row.value), [
+      'node_bbbbbbbbbbbbbbbb',
+      'node_aaaaaaaaaaaaaaaa',
+    ])
+    const byId = await source.candidates(session, candidateRequest('NODE_BBBB'))
+    assert.deepEqual(byId.map(row => row.value), ['node_bbbbbbbbbbbbbbbb'])
+    const missing = await source.candidates(session, candidateRequest('zzz'))
+    assert.deepEqual(missing, [])
+    // The fresh snapshot is reused instead of refetching on every keystroke.
+    assert.equal(requests.length, 1)
+  } finally {
+    unload(harness)
+  }
+})
+
+test('@ candidates return nothing when the state route fails or the query is aborted', async () => {
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 403,
+    async json() {
+      return { code: 'forbidden', message: 'owner access required' }
+    },
+  })
+  const failed = activate()
+  try {
+    const { source } = failed.inputSources[0]
+    const rows = await source.candidates({ sessionId: 'session_test' }, candidateRequest(''))
+    assert.deepEqual(rows, [])
+  } finally {
+    unload(failed)
+  }
+
+  stubStateFetch(nodeState([{ node_id: 'node_dddddddddddddddd', name: 'Rack', online: true, revoked: false }]))
+  const aborted = activate()
+  try {
+    const { source } = aborted.inputSources[0]
+    const controller = new AbortController()
+    controller.abort()
+    const rows = await source.candidates({ sessionId: 'session_test' }, candidateRequest('', controller.signal))
+    assert.deepEqual(rows, [])
+  } finally {
+    unload(aborted)
+  }
+})
+
+test('a pick inserts a node reference whose ref is the node id and label is the current name', async () => {
+  const nodeId = 'node_eeeeeeeeeeeeeeee'
+  const state = nodeState([{ node_id: nodeId, name: '工作电脑', online: true, revoked: false }])
+  stubStateFetch(state)
+  const harness = activate()
+  try {
+    const { source } = harness.inputSources[0]
+    const store = storeOf(harness)
+    const session = { sessionId: 'session_test' }
+    const rows = await source.candidates(session, candidateRequest(''))
+    const picked = source.onPick({
+      candidate: rows[0],
+      session,
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 1, draftRev: 1 },
+    })
+    assert.deepEqual(picked, {
+      insert: {
+        source: 'remote-nodes',
+        ref: nodeId,
+        label: '工作电脑',
+        clipboardText: '@[工作电脑](dsh-remote-node:node_eeeeeeeeeeeeeeee)',
+      },
+    })
+    // The chip uses the neutral @ marker; no file/session appearance is invented.
+    assert.equal(picked.insert.appearance, undefined)
+
+    // A rename after the menu snapshot still labels the pick with the live name.
+    state.nodes[0].name = '工作电脑 2'
+    await store.refresh()
+    const renamed = source.onPick({
+      candidate: rows[0],
+      session,
+      position: 'inline',
+      via: 'menu',
+      action: 'pick',
+      span: { start: 0, end: 1, draftRev: 1 },
+    })
+    assert.equal(renamed.insert.ref, nodeId)
+    assert.equal(renamed.insert.label, '工作电脑 2')
+    assert.equal(renamed.insert.clipboardText, '@[工作电脑 2](dsh-remote-node:node_eeeeeeeeeeeeeeee)')
+  } finally {
+    unload(harness)
+  }
+})
+
+test('codec emits the same canonical mention for clipboard and model projections', async () => {
+  const nodeId = 'node_ffffffffffffffff'
+  const state = nodeState([{ node_id: nodeId, name: 'Rack [A] \\ B', online: true, revoked: false }])
+  stubStateFetch(state)
+  const harness = activate()
+  try {
+    const { source } = harness.inputSources[0]
+    await source.candidates({ sessionId: 'session_test' }, candidateRequest(''))
+    const token = `@[Rack [A\\] \\\\ B](dsh-remote-node:${nodeId})`
+    assert.equal(source.codec.clipboardText(nodeId), token)
+    assert.equal(await source.codec.serialize(nodeId, new AbortController().signal), token)
+    // A deleted row degrades to the node id as the visible label.
+    assert.equal(
+      source.codec.clipboardText('node_missing'),
+      '@[node_missing](dsh-remote-node:node_missing)',
+    )
+  } finally {
+    unload(harness)
   }
 })

@@ -54,6 +54,7 @@ public sealed class NodeController : IAsyncDisposable
         Cache = new ResultCache();
         Shells = new ShellPool(Job);
         Files = new FilePool();
+        Transfers = new FileTransferPool(() => NodeRunId);
         Desktop = new DesktopManager();
         Bridge = new BrowserBridge(SettingsStore.EnsureBridgeToken(Settings));
         Browser = new BrowserPool(Bridge, () => Settings, s => SettingsStore.Save(s), Job);
@@ -74,6 +75,7 @@ public sealed class NodeController : IAsyncDisposable
     public ResultCache Cache { get; }
     public ShellPool Shells { get; }
     public FilePool Files { get; }
+    public FileTransferPool Transfers { get; }
     public BrowserPool Browser { get; }
     public BrowserBridge Bridge { get; }
     public DesktopManager Desktop { get; }
@@ -301,7 +303,7 @@ public sealed class NodeController : IAsyncDisposable
 
     private static string OsString() => "Windows " + Environment.OSVersion.Version;
 
-    private static JsonArray Capabilities() => J.Arr("shell", "fs", "browser", "desktop");
+    private static JsonArray Capabilities() => J.Arr("shell", "fs", "browser", "desktop", "file_transfer");
 
     private string BuildChannelUrl()
     {
@@ -486,6 +488,7 @@ public sealed class NodeController : IAsyncDisposable
         _pendingPairCode = null;
         _pendingPairUrl = null;
         StopClientLoop();
+        Transfers.Reset();
         SetTrayState(TrayState.Unregistered);
         Log.Info("unpaired by user");
         RaiseStateChanged();
@@ -566,6 +569,18 @@ public sealed class NodeController : IAsyncDisposable
                 return await Files.DeleteAsync(p).ConfigureAwait(false);
             case "fs.search":
                 return await Files.SearchAsync(p).ConfigureAwait(false);
+            case "fs.transfer.begin":
+                return await Transfers.BeginAsync(sessionId, p, ct).ConfigureAwait(false);
+            case "fs.transfer.write":
+                return await Transfers.WriteAsync(sessionId, p, ct).ConfigureAwait(false);
+            case "fs.transfer.read":
+                return await Transfers.ReadAsync(sessionId, p, ct).ConfigureAwait(false);
+            case "fs.transfer.commit":
+                return await Transfers.CommitAsync(sessionId, p, ct).ConfigureAwait(false);
+            case "fs.transfer.status":
+                return Transfers.Status(sessionId, p);
+            case "fs.transfer.abort":
+                return Transfers.Abort(sessionId, p);
             case "browser.status":
                 return Browser.Status();
             case "browser.ensure":
@@ -706,6 +721,7 @@ public sealed class NodeController : IAsyncDisposable
             ("tasks", tasks),
             ("browsers", snapshot["browsers"]?.DeepClone() ?? new JsonArray()),
             ("sessions", J.Arr(sessions)),
+            ("transfers", Transfers.Snapshot()),
             ("desktop_lock", Desktop.LockState()));
     }
 
@@ -713,6 +729,7 @@ public sealed class NodeController : IAsyncDisposable
     {
         var releasedShells = 0;
         var releasedTabs = 0;
+        var releasedTransfers = 0;
         switch ((scope ?? "all").Trim().ToLowerInvariant())
         {
             case "shell":
@@ -740,6 +757,7 @@ public sealed class NodeController : IAsyncDisposable
                 }
                 break;
             case "fs":
+                releasedTransfers = Transfers.AbortSession(sessionId);
                 break;
             case "desktop":
                 break;
@@ -747,11 +765,17 @@ public sealed class NodeController : IAsyncDisposable
                 releasedShells = Shells.CloseSessionShells(sessionId);
                 var all = Browser.ReleaseAll(sessionId);
                 releasedTabs = Msg.Int(all, "tabs", 0);
+                releasedTransfers = Transfers.AbortSession(sessionId);
                 break;
         }
-        Log.Info($"node.release scope={scope} shells={releasedShells} tabs={releasedTabs}");
+        Log.Info($"node.release scope={scope} shells={releasedShells} tabs={releasedTabs} " +
+                 $"transfers={releasedTransfers}");
         RaiseStateChanged();
-        return J.Obj(("released", J.Obj(("shells", releasedShells), ("tabs", releasedTabs), ("tasks", 0))));
+        return J.Obj(("released", J.Obj(
+            ("shells", releasedShells),
+            ("tabs", releasedTabs),
+            ("tasks", 0),
+            ("transfers", releasedTransfers))));
     }
 
     // ------------------------------------------------------------ notifications
@@ -834,6 +858,7 @@ public sealed class NodeController : IAsyncDisposable
         await GoingOfflineAsync("suspend", 300).ConfigureAwait(false);
         await DisposeClientAsync().ConfigureAwait(false);
         Shells.DisposeAll();
+        Transfers.Reset();
         Browser.TerminateManagedBrowser();
         Cache.Clear();
         SetTrayState(Credentials is { IsValid: true } ? TrayState.Disconnected : TrayState.Unregistered);
@@ -843,6 +868,7 @@ public sealed class NodeController : IAsyncDisposable
     public void Resume()
     {
         NodeRunId = NewRunId();
+        Transfers.Reset();
         Log.Info($"system resume: new run_id={NodeRunId}");
         if (Credentials is { IsValid: true }) StartClientLoop();
         RaiseStateChanged();
@@ -906,6 +932,14 @@ public sealed class NodeController : IAsyncDisposable
         catch (Exception ex)
         {
             Log.Exception("shell pool dispose", ex);
+        }
+        try
+        {
+            Transfers.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Exception("transfer pool dispose", ex);
         }
         try
         {
