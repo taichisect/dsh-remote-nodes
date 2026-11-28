@@ -9,6 +9,10 @@
  */
 
 import { randomBytes, randomUUID } from 'node:crypto'
+import { HOST_FEATURES } from './compat.js'
+import { normalizeFeatures, normalizeTerminal, normalizeTerminalList } from './terminal.js'
+
+export { normalizeFeatures, normalizeTerminal, normalizeTerminalList } from './terminal.js'
 
 /** Current protocol version (`v` field). */
 export const PROTOCOL_VERSION = 1
@@ -67,6 +71,8 @@ export const OP_ERROR_CODES = Object.freeze([
   'not_found',
   'shell_busy',
   'shell_not_found',
+  'terminal_busy',
+  'terminal_not_found',
   'tab_busy',
   'tab_not_found',
   'browser_unavailable',
@@ -96,6 +102,8 @@ export const OP_ERROR_CODES = Object.freeze([
 export const NOTIFY_KINDS = Object.freeze([
   'state_changed',
   'shell_state',
+  'terminal_output',
+  'terminal_exit',
   'browser_state',
   'pairing_revoked',
   'going_offline',
@@ -153,6 +161,9 @@ function baseHello(message) {
         .slice(0, 16)
       : [],
     browser: normalizeBrowser(message.browser),
+    terminal: normalizeTerminal(message.terminal),
+    terminals: normalizeTerminalList(message.terminals),
+    features: normalizeFeatures(message.features),
     elevated: message.elevated === true,
     state: boundedString(message.state, 64, 'connected'),
     queued: clampInt(message.queued, 0, 1e9, 0),
@@ -344,12 +355,21 @@ export function validateNotify(message) {
     running: clampInt(message.running, 0, 1e9, 0),
     desktopBusy: message.desktop_busy === true,
     browser: message.browser === undefined ? undefined : normalizeBrowser(message.browser),
+    terminal: message.terminal === undefined ? undefined : normalizeTerminal(message.terminal),
+    terminals: message.terminals === undefined ? undefined : normalizeTerminalList(message.terminals),
+    terminalId: boundedString(message.terminal_id, 80, '') || undefined,
+    offset: typeof message.offset === 'number' && Number.isFinite(message.offset) ? Math.max(0, Math.floor(message.offset)) : undefined,
+    dataB64: boundedString(message.data_b64, 1024 * 1024, '') || undefined,
+    exitCode: typeof message.exit_code === 'number' && Number.isFinite(message.exit_code) ? Math.trunc(message.exit_code) : undefined,
   }
   return { ok: true, notify }
 }
 
 /** Build a `hello_ok` message. */
-export function buildHelloOk({ instanceId, nodeId, token, heartbeatMs = HEARTBEAT_INTERVAL_MS, newRun = false, minApp }) {
+export function buildHelloOk({
+  instanceId, nodeId, token, heartbeatMs = HEARTBEAT_INTERVAL_MS, newRun = false, minApp,
+  features = HOST_FEATURES,
+}) {
   const message = {
     v: PROTOCOL_VERSION,
     type: 'hello_ok',
@@ -361,6 +381,8 @@ export function buildHelloOk({ instanceId, nodeId, token, heartbeatMs = HEARTBEA
   // The token is only ever present in pair-mode hello_ok.
   if (typeof token === 'string' && token.length > 0) message.token = token
   if (typeof minApp === 'string' && minApp.length > 0) message.min_app = minApp
+  const capabilityFeatures = normalizeFeatures(features)
+  if (capabilityFeatures.length > 0) message.features = capabilityFeatures
   return message
 }
 

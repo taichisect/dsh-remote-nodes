@@ -17,7 +17,15 @@ import { createRemoteTools } from './lib/tools.js'
 import { createNodeTargetResolver, installNodeReferenceContext } from './lib/node-refs.js'
 import { createTransferManager } from './lib/transfer.js'
 import { createAdminApi, STATE_PATH, PAIR_BEGIN_PATH, RENAME_PATH, DELETE_PATH } from './lib/admin-api.js'
+import { TerminalBridge, TERMINAL_PATH } from './lib/terminal-bridge.js'
+import { createTerminalAssetRoutes } from './lib/terminal-assets.js'
 import { isValidChannelPath, DEFAULT_RECONNECT_GRACE_MS, DEFAULT_MAX_PENDING_PER_SESSION } from './lib/protocol.js'
+import {
+  DIALECT_SKILL_DESCRIPTION,
+  DIALECT_SKILL_NAME,
+  loadDialectSkillContent,
+  terminalGuidanceText,
+} from './lib/dialects.js'
 
 export const name = 'remote-nodes'
 export const inject = ['tools', 'webServer', 'workingDirectory', 'sandboxPolicy']
@@ -127,6 +135,7 @@ export function apply(ctx, config) {
     logger,
     config: { channelPath: settings.channelPath },
   })
+  const terminalBridge = new TerminalBridge({ channel, controller, logger })
 
   // 1) Reverse-channel upgrade route.
   ctx.effect(() => {
@@ -163,6 +172,38 @@ export function apply(ctx, config) {
     }
   }, 'remote-nodes.admin-api')
 
+  // 2a) Owner-only vendored xterm assets for the terminal tab.
+  ctx.effect(() => {
+    const disposers = []
+    try {
+      for (const route of createTerminalAssetRoutes()) disposers.push(ctx.webServer.register(route))
+    } catch (error) {
+      for (const dispose of disposers.reverse()) dispose()
+      throw error
+    }
+    logger.info?.('remote-nodes: terminal assets registered (owner-only)')
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }, 'remote-nodes.terminal-assets')
+
+  // 2b) Owner-only terminal bridge for the right-sidebar xterm tabs.
+  ctx.effect(() => {
+    const dispose = ctx.webServer.registerUpgrade({
+      path: TERMINAL_PATH,
+      auth: 'required',
+      handler(req, socket, head, peer) {
+        if (peer?.principal?.kind !== 'owner') {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+          return
+        }
+        terminalBridge.handleUpgrade(req, socket, head, peer)
+      },
+    })
+    logger.info?.(`remote-nodes: terminal bridge registered at ${TERMINAL_PATH} (owner-only)`)
+    return dispose
+  }, 'remote-nodes.terminal-bridge')
+
   // 3) Structured @node references. The pre-step listener records the
   // current turn's selection as normal sourced user context; the tool resolver
   // turns that selection into an omitted node_id or rejects a conflict before
@@ -185,6 +226,32 @@ export function apply(ctx, config) {
     ctx.effect(() => ctx.tools.register(tool), `remote-nodes.tool(${tool.name})`)
   }
 
+  // 4b) Terminal dialect guidance. The section is static; the authoritative
+  // dialect is the shell's shell_kind in each tool result. The long reference
+  // is a package skill so it loads only when the model asks for it. Both are
+  // optional: a composition without systemPrompt/skills keeps the tools.
+  const guidanceText = terminalGuidanceText()
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['systemPrompt', 'skills', 'tools'], scope => {
+      scope.effect(() => scope.systemPrompt.section({
+        name: 'remote-nodes:terminal-dialects',
+        order: 1050,
+        text: context => {
+          const visible = scope.tools.get('remote_shell', context?.scope, context?.toolSet)
+          return visible === undefined ? '' : guidanceText
+        },
+        interpolate: false,
+        retirement: 'The remote node terminal guidance no longer applies.',
+      }), 'remote-nodes.dialect-section')
+      scope.effect(() => scope.skills.register({
+        name: DIALECT_SKILL_NAME,
+        description: DIALECT_SKILL_DESCRIPTION,
+        content: loadDialectSkillContent(),
+        source: 'bundled',
+      }), 'remote-nodes.dialect-skill')
+    })
+  }
+
   // 5) Load persisted state and announce readiness.
   void registry.ready.then(() => {
     const nodeCount = registry.listNodes().length
@@ -195,6 +262,11 @@ export function apply(ctx, config) {
 
   // 6) Teardown: settle pending requests, close sockets, flush the registry.
   ctx.effect(() => () => {
+    try {
+      terminalBridge.dispose()
+    } catch (error) {
+      logger.warn?.(`remote-nodes: terminal bridge dispose failed: ${error?.message ?? error}`)
+    }
     try {
       controller.dispose()
     } catch (error) {

@@ -68,11 +68,39 @@ Chrome 扩展不直接连接 DSH。DSH 插件也不直接调用浏览器 API，�
 
 ### Shell 与文件
 
-Shell 使用持久的 `cmd.exe`，可以连续执行命令、读取输出、写入标准输入或结束进程。每个 Shell 属于一个 DSH 会话，输出使用有界缓冲区，溢出时明确标记数据缺口。
+节点维护一组已探测的终端 profile。默认 profile 是 Windows 内置的 Windows PowerShell 5.1
+（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`，不要求额外安装 pwsh 7）；
+cmd 作为第二个内置 profile 始终可用。节点只允许选择一个 active profile，切换时关闭该节点上
+所有现有 Shell，因为一个 Shell 的方言在打开时固定，混合方言会让模型指导失效。
+
+Shell 是持久的：可以连续执行命令、读取输出、写入标准输入或结束进程。每个 Shell 属于一个
+DSH 会话，输出使用有界缓冲区，溢出时明确标记数据缺口。`hello`、`node.info` 和
+`state_changed` 上报 active profile 与可用 profile；`shell.open`、`shell.list` 和
+`shell.exec` 的 `shell_kind` 是该 Shell 的权威方言。Host 根据这个字段加载方言指导，不在
+cmd 和 PowerShell 之间翻译命令。
+
+节点应用 1.2.0 起支持终端 profile 和 PowerShell 行式 Shell；更早的节点只支持 cmd。Host
+通过 `hello_ok.features` 和节点 `hello.features` 协商；旧 Host 连接新节点时，节点回退
+cmd 并上报 `degraded: "host_unsupported"`，旧节点的 cmd 能力保持可用。DSH 侧在节点列表和
+状态中显示版本与缺失能力，低于最低版本的节点不会被静默当作新节点使用。
+
+行式 Shell 不适合多行块和全屏交互程序。侧栏持久终端与它分开，使用 Windows ConPTY：
+每个终端是节点上的独立进程，输出原始 VT 字节流，支持全屏程序、resize 和通过输入字节发送
+Ctrl-C。节点按 DSH 会话维护终端池，每个终端保留 2 MiB 有界原始输出，提供
+`terminal.open/write/resize/read/close/list`，输出通过 `terminal_output`、退出通过
+`terminal_exit` 通知。`node.resources` 的 `terminals` 只列这些用户终端；直接执行的
+`remote_shell` 命令只在 `shells` 中，不冒充终端资源。
+
+Host 通过 owner-only WebSocket 桥连接浏览器和节点，转发原始输出与输入；不把节点终端接入
+官方 `terminalController`，因为官方 tab 绑定本地 Host 终端。客户端在右侧栏注册独立的
+`multiple: true` tab，使用随插件打包的 xterm 6 + addon-fit 渲染；多窗口由多个右侧栏 tab
+提供，全屏使用浏览器全屏或侧栏呈现，不修改官方 terminal tab。该能力通过
+`terminal.sidebar.v1` 协商，最低节点 1.3.0、最低 Host 1.5.0；旧节点仍可使用行式 Shell。
+
+cmd 行式 Shell 不再使用 `chcp 65001`；它按系统 OEM 代码页（中文 Windows 通常为 936）编码 stdin、解码 stdout，
+因此中文命令和中文路径可以直接使用。OEM 代码页无法表示的字符（例如部分 emoji）仍需改用 PowerShell。
 
 文件操作独立于 Shell，支持读写、目录、移动、删除和正则搜索。递归删除不跟随符号链接或 junction。单次文件读写受通道帧上限制约；较大的单个文件通过 Host 编排的 `remote_file_transfer` 推送或拉取，不把完整内容交给 Agent。传输只接受普通文件，默认不覆盖，并限制并发、单文件大小、暂存空间和完成状态保留时间。
-
-当前 Shell 不适合多行 `cmd` 块和全屏交互程序。协议 v1 不提供 PowerShell 或 VT 终端。
 
 ### 桌面
 

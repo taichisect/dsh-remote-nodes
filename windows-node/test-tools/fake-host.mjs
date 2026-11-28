@@ -376,6 +376,15 @@ async function expectHello(conn, expectedMode) {
     hello.browser && typeof hello.browser.bridge_port === 'number' && hello.browser.bridge_port > 0,
     hello.browser);
   check(`hello.${expectedMode}.elevated`, typeof hello.elevated === 'boolean', hello.elevated);
+  check(`hello.${expectedMode}.terminal`,
+    hello.terminal && hello.terminal.type === 'cmd' && hello.terminal.assumed === false,
+    JSON.stringify(hello.terminal));
+  check(`hello.${expectedMode}.terminals`,
+    Array.isArray(hello.terminals) && hello.terminals.length >= 2,
+    JSON.stringify(hello.terminals));
+  check(`hello.${expectedMode}.features`,
+    Array.isArray(hello.features) && hello.features.includes('terminal.profiles.v1'),
+    JSON.stringify(hello.features));
   return hello;
 }
 
@@ -387,6 +396,7 @@ function helloOkPayload(includeToken) {
     node_id: nodeId,
     heartbeat_ms: 20000,
     new_run: true,
+    features: ['terminal.profiles.v1'],
   };
   if (includeToken) payload.token = token;
   return payload;
@@ -1013,7 +1023,7 @@ async function runSuite(conn, hello) {
   if (info) {
     check('node.info.node_id', info.node_id === nodeId, info.node_id);
     check('node.info.node_run_id', info.node_run_id === hello.node_run_id, info.node_run_id);
-    check('node.info.app_version', info.app_version === '1.0.0', info.app_version);
+    check('node.info.app_version', info.app_version === '1.3.2', info.app_version);
     check('node.info.capabilities',
       Array.isArray(info.capabilities) && info.capabilities.includes('shell') && info.capabilities.includes('desktop'),
       info.capabilities);
@@ -1029,6 +1039,7 @@ async function runSuite(conn, hello) {
   if (shell) {
     check('shell.open.shell_id', typeof shell.shell_id === 'string' && /^sh_/.test(shell.shell_id), shell.shell_id);
     check('shell.open.shell_kind', shell.shell_kind === 'cmd', shell.shell_kind);
+    check('shell.open.terminal.type', shell.terminal && shell.terminal.type === 'cmd', JSON.stringify(shell.terminal));
     check('shell.open.cwd', shell.cwd === winWorkDir, shell.cwd);
     check('shell.open.title', shell.title === 'fake-host shell', shell.title);
   }

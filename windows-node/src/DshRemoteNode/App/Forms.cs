@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json.Nodes;
 using DshRemoteNode.Core;
 using DshRemoteNode.Net;
+using DshRemoteNode.Terminal;
 
 namespace DshRemoteNode.App;
 
@@ -17,6 +18,7 @@ public sealed class StatusForm : Form
     private readonly Label _nodeNameValue;
     private readonly Label _nodeIdValue;
     private readonly Label _runIdValue;
+    private readonly Label _terminalValue;
     private readonly Label _urlValue;
     private readonly Label _bridgeValue;
     private readonly Label _desktopValue;
@@ -32,7 +34,7 @@ public sealed class StatusForm : Form
         _openLogs = openLogs;
 
         Text = "DSH Remote Node 状态";
-        ClientSize = new Size(560, 470);
+        ClientSize = new Size(560, 500);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -55,6 +57,7 @@ public sealed class StatusForm : Form
         _nodeNameValue = AddRow(table, "节点名称", "");
         _nodeIdValue = AddRow(table, "节点 ID", "");
         _runIdValue = AddRow(table, "运行 ID", "");
+        _terminalValue = AddRow(table, "终端", "");
         _urlValue = AddRow(table, "DSH 地址", "");
         _bridgeValue = AddRow(table, "浏览器桥接", "");
         _desktopValue = AddRow(table, "桌面", "");
@@ -147,6 +150,8 @@ public sealed class StatusForm : Form
         _nodeNameValue.Text = _controller.Settings.NodeName;
         _nodeIdValue.Text = paired ? _controller.Credentials!.NodeId : "未配对";
         _runIdValue.Text = paired ? _controller.NodeRunId : "-";
+        var terminal = _controller.Terminals.Active;
+        _terminalValue.Text = $"{terminal.Label}（{terminal.TypeKey}{(terminal.Available ? "" : "，不可用")}）";
         _urlValue.Text = string.IsNullOrEmpty(_controller.Settings.DshUrl) ? "未配置" : _controller.Settings.DshUrl;
         var bridge = _controller.Bridge;
         _bridgeValue.Text = _controller.Browser.BridgeAvailable
@@ -185,6 +190,10 @@ public sealed class SettingsForm : Form
     private readonly TextBox _pairCodeBox;
     private readonly Button _pairButton;
     private readonly TextBox _nameBox;
+    private readonly ComboBox _terminalBox;
+    private readonly Button _terminalRefreshButton;
+    private readonly Label _terminalTypeLabel;
+    private readonly List<TerminalProfile> _terminalProfiles = new();
     private readonly Label _bridgeLabel;
     private readonly Button _copyTokenButton;
     private readonly CheckBox _autostartBox;
@@ -199,7 +208,7 @@ public sealed class SettingsForm : Form
     {
         _controller = controller;
         Text = "DSH Remote Node 设置";
-        ClientSize = new Size(560, 500);
+        ClientSize = new Size(560, 600);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -228,6 +237,18 @@ public sealed class SettingsForm : Form
 
         _nameBox = new TextBox { Dock = DockStyle.Fill };
         AddControlRow(table, "节点名称", _nameBox);
+
+        var terminalPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, Height = 30, WrapContents = false };
+        _terminalBox = new ComboBox { Width = 300, DropDownStyle = ComboBoxStyle.DropDownList };
+        _terminalBox.SelectedIndexChanged += (_, _) => UpdateTerminalTypeLabel();
+        _terminalRefreshButton = new Button { Text = "重新探测", Width = 88, Height = 26 };
+        _terminalRefreshButton.Click += (_, _) => RefreshTerminalChoices();
+        terminalPanel.Controls.Add(_terminalBox);
+        terminalPanel.Controls.Add(_terminalRefreshButton);
+        AddControlRow(table, "终端", terminalPanel);
+
+        _terminalTypeLabel = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Color.DimGray };
+        AddControlRow(table, "终端类型", _terminalTypeLabel);
 
         var bridgePanel = new FlowLayoutPanel { Dock = DockStyle.Fill, Height = 30, WrapContents = false };
         _bridgeLabel = new Label { AutoSize = true, TextAlign = ContentAlignment.MiddleLeft };
@@ -323,6 +344,7 @@ public sealed class SettingsForm : Form
             var settings = _controller.Settings;
             _urlBox.Text = settings.DshUrl;
             _nameBox.Text = settings.NodeName;
+            ReloadTerminalChoices();
             _autostartBox.Checked = settings.Autostart;
             _insecureTlsBox.Checked = settings.InsecureTls;
             _browserModeBox.SelectedIndex = settings.BrowserMode == "attach_only" ? 1 : 0;
@@ -357,6 +379,9 @@ public sealed class SettingsForm : Form
         var paired = _controller.Credentials is { IsValid: true };
         var connection = _controller.IsConnected ? "已连接" : (_controller.Pairing ? "配对中…" : "未连接");
         var text = $"配对：{(paired ? "已配对（" + _controller.Credentials!.NodeId + "）" : "未配对")} · 连接：{connection}";
+        text += $" · 终端：{_controller.Terminals.Active.Label}";
+        if (!_controller.HostSupportsTerminalProfiles && _controller.Terminals.Active.Type == TerminalType.PowerShell)
+            text += "（DSH 插件不支持终端切换，已回退 cmd）";
         if (!string.IsNullOrEmpty(_controller.LastErrorCode))
             text += $" · 错误：{_controller.LastErrorCode}";
         _statusLabel.Text = text;
@@ -364,6 +389,44 @@ public sealed class SettingsForm : Form
         _bridgeLabel.Text = _controller.Browser.BridgeAvailable
             ? $"127.0.0.1:{_controller.Bridge.Port}"
             : $"端口 {_controller.Settings.Bridge.Port}（不可用）";
+    }
+
+    private void ReloadTerminalChoices()
+    {
+        var selectedId = _terminalBox.SelectedIndex >= 0 && _terminalBox.SelectedIndex < _terminalProfiles.Count
+            ? _terminalProfiles[_terminalBox.SelectedIndex].Id
+            : _controller.Terminals.ActiveId;
+        _terminalProfiles.Clear();
+        _terminalBox.Items.Clear();
+        foreach (var profile in _controller.Terminals.Profiles)
+        {
+            _terminalProfiles.Add(profile);
+            _terminalBox.Items.Add($"{profile.Label}（{profile.TypeKey}{(profile.Available ? "" : "，不可用")}）");
+        }
+        var index = _terminalProfiles.FindIndex(profile =>
+            string.Equals(profile.Id, selectedId, StringComparison.OrdinalIgnoreCase));
+        _terminalBox.SelectedIndex = index >= 0 ? index : 0;
+        UpdateTerminalTypeLabel();
+    }
+
+    private void RefreshTerminalChoices()
+    {
+        _controller.Terminals.RefreshDetection();
+        ReloadTerminalChoices();
+    }
+
+    private void UpdateTerminalTypeLabel()
+    {
+        var index = _terminalBox.SelectedIndex;
+        if (index < 0 || index >= _terminalProfiles.Count)
+        {
+            _terminalTypeLabel.Text = "未选择";
+            return;
+        }
+        var profile = _terminalProfiles[index];
+        var version = string.IsNullOrWhiteSpace(profile.Version) ? "版本未知" : profile.Version;
+        var availability = profile.Available ? "可用" : (profile.UnavailableReason ?? "不可用");
+        _terminalTypeLabel.Text = $"{profile.TypeKey} · {version} · {availability}";
     }
 
     private void PairNow()
@@ -396,6 +459,35 @@ public sealed class SettingsForm : Form
     private void SaveSettings()
     {
         var settings = _controller.Settings;
+        var terminalIndex = _terminalBox.SelectedIndex;
+        if (terminalIndex >= 0 && terminalIndex < _terminalProfiles.Count)
+        {
+            var selected = _terminalProfiles[terminalIndex];
+            if (!string.Equals(selected.Id, _controller.Terminals.ActiveId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (_controller.Shells.Count > 0)
+                {
+                    var confirm = MessageBox.Show(this,
+                        $"切换终端会关闭当前 {_controller.Shells.Count} 个 Shell，是否继续？",
+                        "切换终端", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (confirm != DialogResult.Yes)
+                    {
+                        ReloadTerminalChoices();
+                        return;
+                    }
+                }
+                try
+                {
+                    _controller.SetTerminalProfile(selected.Id);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, ex.Message, "切换终端", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    ReloadTerminalChoices();
+                    return;
+                }
+            }
+        }
         var urlChanged = !string.Equals(settings.DshUrl, _urlBox.Text.Trim(), StringComparison.OrdinalIgnoreCase);
         var name = _nameBox.Text.Trim();
         if (name.Length > 0) settings.NodeName = name;
@@ -505,6 +597,7 @@ public sealed class ResourcesForm : Form
 {
     private readonly NodeController _controller;
     private readonly ListView _shellsView;
+    private readonly ListView _terminalsView;
     private readonly ListView _tabsView;
     private readonly Label _lockLabel;
 
@@ -530,6 +623,20 @@ public sealed class ResourcesForm : Form
         _shellsView.Columns.Add("会话", 190);
         _shellsView.Columns.Add("未读字节", 80);
 
+        _terminalsView = new ListView
+        {
+            Dock = DockStyle.Fill,
+            View = View.Details,
+            FullRowSelect = true,
+            GridLines = true,
+        };
+        _terminalsView.Columns.Add("终端 ID", 110);
+        _terminalsView.Columns.Add("标题", 130);
+        _terminalsView.Columns.Add("状态", 70);
+        _terminalsView.Columns.Add("会话", 190);
+        _terminalsView.Columns.Add("PID", 60);
+        _terminalsView.Columns.Add("尺寸", 60);
+
         _tabsView = new ListView
         {
             Dock = DockStyle.Fill,
@@ -545,10 +652,13 @@ public sealed class ResourcesForm : Form
         _lockLabel = new Label { Dock = DockStyle.Bottom, Height = 26, Text = "桌面锁：未占用", ForeColor = Color.DimGray };
 
         var tabs = new TabControl { Dock = DockStyle.Fill };
-        var shellPage = new TabPage("Shell 会话");
+        var terminalPage = new TabPage("终端（资源）");
+        terminalPage.Controls.Add(_terminalsView);
+        var shellPage = new TabPage("命令 Shell");
         shellPage.Controls.Add(_shellsView);
         var tabPage = new TabPage("浏览器标签");
         tabPage.Controls.Add(_tabsView);
+        tabs.TabPages.Add(terminalPage);
         tabs.TabPages.Add(shellPage);
         tabs.TabPages.Add(tabPage);
 
@@ -563,8 +673,16 @@ public sealed class ResourcesForm : Form
         close.Click += (_, _) => Hide();
         var refresh = new Button { Text = "刷新", Width = 84, Height = 30 };
         refresh.Click += (_, _) => RefreshView();
+        var closeTerminal = new Button { Text = "关闭选中终端", Width = 120, Height = 30 };
+        closeTerminal.Click += (_, _) =>
+        {
+            if (_terminalsView.SelectedItems.Count == 0) return;
+            var id = _terminalsView.SelectedItems[0].Text;
+            if (_controller.TerminalSessions.CloseAny(id)) RefreshView();
+        };
         buttons.Controls.Add(close);
         buttons.Controls.Add(refresh);
+        buttons.Controls.Add(closeTerminal);
 
         Controls.Add(tabs);
         Controls.Add(_lockLabel);
@@ -589,6 +707,23 @@ public sealed class ResourcesForm : Form
                 _shellsView.Items.Add(item);
             }
             _shellsView.EndUpdate();
+
+            var terminals = _controller.TerminalSessions.ResourcesJson();
+            _terminalsView.BeginUpdate();
+            _terminalsView.Items.Clear();
+            foreach (var terminal in terminals)
+            {
+                var item = new ListViewItem(Msg.Str(terminal, "terminal_id") ?? "");
+                item.SubItems.Add(Msg.Str(terminal, "title") ?? "");
+                item.SubItems.Add(Msg.Str(terminal, "status") ?? "");
+                item.SubItems.Add(Msg.Str(terminal, "session_id") ?? "");
+                item.SubItems.Add(Msg.Int(terminal, "pid", 0).ToString());
+                item.SubItems.Add($"{Msg.Int(terminal, "cols", 0)}x{Msg.Int(terminal, "rows", 0)}");
+                if (Msg.Str(terminal, "status") == "exited")
+                    item.ForeColor = Color.DimGray;
+                _terminalsView.Items.Add(item);
+            }
+            _terminalsView.EndUpdate();
 
             _tabsView.BeginUpdate();
             _tabsView.Items.Clear();

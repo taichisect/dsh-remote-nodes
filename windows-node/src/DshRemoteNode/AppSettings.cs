@@ -19,6 +19,13 @@ public sealed class NodeSettings
     [JsonPropertyName("browser_mode")] public string BrowserMode { get; set; } = "auto";
     [JsonPropertyName("browser_profile_dir")] public string? BrowserProfileDir { get; set; }
     [JsonPropertyName("insecure_tls")] public bool InsecureTls { get; set; }
+    [JsonPropertyName("terminal")] public TerminalSettings Terminal { get; set; } = new();
+}
+
+/// <summary>Selected terminal profile; the profile list itself is detected by the node.</summary>
+public sealed class TerminalSettings
+{
+    [JsonPropertyName("profile_id")] public string ProfileId { get; set; } = "powershell-5.1";
 }
 
 public sealed class BridgeSettings
@@ -73,6 +80,10 @@ public static class SettingsStore
     public static void Normalize(NodeSettings s)
     {
         s.Bridge ??= new BridgeSettings();
+        s.Terminal ??= new TerminalSettings();
+        s.Terminal.ProfileId = string.IsNullOrWhiteSpace(s.Terminal.ProfileId)
+            ? "powershell-5.1"
+            : s.Terminal.ProfileId.Trim();
         if (s.Bridge.Port is < 1024 or > 65535) s.Bridge.Port = AppPaths.DefaultBridgePort;
         s.NodeName = string.IsNullOrWhiteSpace(s.NodeName) ? AppPaths.MachineName : s.NodeName.Trim();
         s.DshUrl = s.DshUrl?.Trim() ?? "";

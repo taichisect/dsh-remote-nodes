@@ -71,6 +71,9 @@ function sanitizeNodeRow(nodeId, row) {
     platform: typeof row.platform === 'string' ? row.platform.slice(0, 256) : '',
     app_version: typeof row.app_version === 'string' ? row.app_version.slice(0, 256) : '',
     capabilities,
+    terminal: P.normalizeTerminal(row.terminal),
+    terminals: P.normalizeTerminalList(row.terminals),
+    features: P.normalizeFeatures(row.features),
     created_at_ms: P.clampInt(row.created_at_ms, 0, Number.MAX_SAFE_INTEGER, Date.now()),
     last_seen_ms: P.clampInt(row.last_seen_ms, 0, Number.MAX_SAFE_INTEGER, 0) || null,
     last_run_id: lastRunId,
@@ -265,6 +268,9 @@ export class Registry {
       platform: node.platform,
       app_version: node.app_version,
       capabilities: [...node.capabilities],
+      terminal: node.terminal ?? null,
+      terminals: [...node.terminals],
+      features: [...node.features],
       created_at_ms: node.created_at_ms,
       last_seen_ms: node.last_seen_ms,
       last_run_id: node.last_run_id,
@@ -323,7 +329,10 @@ export class Registry {
    * Create a new paired node row and issue its one-time token.
    * @returns {{ nodeId: string, token: string, node: object }} the raw token is returned to the node once
    */
-  async createPairedNode({ name, platform = '', appVersion = '', capabilities = [], nodeRunId = null } = {}) {
+  async createPairedNode({
+    name, platform = '', appVersion = '', capabilities = [], nodeRunId = null,
+    terminal = null, terminals = [], features = [],
+  } = {}) {
     let nodeId = newNodeId()
     while (this._state.nodes[nodeId] !== undefined) nodeId = newNodeId()
     const token = randomBytes(32).toString('base64url')
@@ -337,6 +346,9 @@ export class Registry {
       capabilities: Array.isArray(capabilities)
         ? capabilities.filter(capability => typeof capability === 'string').slice(0, 16)
         : [],
+      terminal: P.normalizeTerminal(terminal),
+      terminals: P.normalizeTerminalList(terminals),
+      features: P.normalizeFeatures(features),
       created_at_ms: now,
       last_seen_ms: now,
       last_run_id: typeof nodeRunId === 'string' ? nodeRunId : null,
@@ -364,8 +376,28 @@ export class Registry {
     if (hello.os) node.platform = hello.os.slice(0, 256)
     if (hello.app) node.app_version = hello.app.slice(0, 256)
     if (hello.capabilities.length > 0) node.capabilities = [...hello.capabilities]
+    node.terminal = P.normalizeTerminal(hello.terminal)
+    node.terminals = P.normalizeTerminalList(hello.terminals)
+    node.features = P.normalizeFeatures(hello.features)
     this.saveSoon()
     return { newRun, node: this.publicNode(node) }
+  }
+
+  /**
+   * Update the active terminal reported by a live `state_changed` notification.
+   * Returns the credential-free row, or undefined when the node was deleted.
+   * @param {string} nodeId
+   * @param {unknown} terminal
+   * @param {unknown} [terminals]
+   */
+  updateTerminal(nodeId, terminal, terminals) {
+    const node = this._state.nodes[nodeId]
+    if (!node) return undefined
+    const normalized = P.normalizeTerminal(terminal)
+    if (normalized !== null) node.terminal = normalized
+    if (terminals !== undefined) node.terminals = P.normalizeTerminalList(terminals)
+    this.saveSoon()
+    return this.publicNode(node)
   }
 
   /** Record liveness without forcing a disk write. */

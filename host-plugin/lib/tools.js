@@ -18,6 +18,7 @@
 
 import { clampInt } from './protocol.js'
 import { saveImageAttachment, renderImageValue, describeImage } from './images.js'
+import { describeTerminal, isSupportedTerminalType } from './terminal.js'
 
 /** Canonical tool names, in registration order. */
 export const REMOTE_TOOL_NAMES = Object.freeze([
@@ -282,7 +283,7 @@ const SHELL_PARAMS = {
     'open: create a shell (cwd, title optional). exec: run a command and wait (shell_id, command; wait_ms optional). read: drain unread output (shell_id; max_bytes optional). result: last command metadata (shell_id). write: raw stdin for interactive programs (shell_id, data; newline optional). signal: send ctrl-c/ctrl-break/kill (shell_id, signal). list: list shells. close: terminate the shell process tree (shell_id).',
   ),
   shell_id: { type: 'string', description: 'Shell id returned by action "open" or "list".' },
-  command: { type: 'string', description: 'Command line written to the shell stdin (action "exec").' },
+  command: { type: 'string', description: 'Command line written to the shell stdin (action "exec"); use the dialect reported by the shell\'s shell_kind.' },
   cwd: { type: 'string', description: 'Starting directory for a new shell (action "open"; defaults to the node user profile).' },
   title: { type: 'string', description: 'Display title for a new shell (action "open").' },
   wait_ms: { type: 'integer', min: 0, max: 120000, description: 'How long exec waits for completion, default 15000, max 120000. When it expires the result status is "running"; poll with read/result.' },
@@ -453,7 +454,7 @@ const ADMIN_PARAMS = {
 
 const RELEASE_PARAMS = {
   node_id: NODE_ID_PARAM,
-  scope: actionParam(['all', 'shell', 'browser', 'fs', 'desktop'], 'Pool to release; "all" releases every shell, tab and lock.'),
+  scope: actionParam(['all', 'shell', 'terminal', 'browser', 'fs', 'desktop'], 'Pool to release; "all" releases every shell, terminal, tab and lock.'),
   id: { type: 'string', description: 'Optional resource id (shell_id, tab_id or browser_id) to release instead of the whole pool.' },
 }
 
@@ -467,6 +468,7 @@ function createActionTool({
   requiredByAction,
   timeoutMs,
   buildRequest,
+  beforeRequest,
   render = renderJson,
   toolTimeoutMs,
 }) {
@@ -483,6 +485,9 @@ function createActionTool({
       requireForAction(name, values.action, values, requiredByAction)
       const { node_id: explicitNodeId, action, ...rest } = values
       const nodeId = await executionNodeId(exec, explicitNodeId, name)
+      if (typeof beforeRequest === 'function') {
+        await beforeRequest({ action, rest, nodeId, exec })
+      }
       const request = buildRequest(action, rest)
       const timeout = typeof timeoutMs === 'function' ? timeoutMs(action, rest) : timeoutMs
       const outcome = await controllerRequest(exec, nodeId, sessionId, request, timeout)
@@ -510,7 +515,7 @@ function createActionTool({
 function createNodeListTool() {
   return {
     name: 'remote_node_list',
-    description: 'List the Windows nodes registered with this DSH instance with their online state, capabilities, platform and pending activity. Call this first to pick the node_id used by every other remote_* tool.',
+    description: 'List the Windows nodes registered with this DSH instance with their online state, capabilities, platform, terminal dialect, node compatibility and pending activity. Call this first to pick the node_id used by every other remote_* tool, and read each node\'s terminal type before writing shell commands.',
     parameters: buildParamsSchema({}, []),
     output: output((_args, value) => {
       const lines = []
@@ -524,7 +529,14 @@ function createNodeListTool() {
           const state = node.revoked ? 'revoked' : node.online ? 'online' : 'offline'
           const details = []
           if (node.os) details.push(String(node.os))
+          if (node.terminal) details.push(`terminal ${describeTerminal(node.terminal)}`)
           if (Array.isArray(node.capabilities) && node.capabilities.length > 0) details.push(node.capabilities.join('/'))
+          if (Array.isArray(node.compatibility?.unsupported_features) && node.compatibility.unsupported_features.length > 0) {
+            const features = node.compatibility.unsupported_features
+              .filter(entry => entry.reason !== 'host_feature_unavailable')
+              .map(entry => entry.feature)
+            if (features.length > 0) details.push(`node update needed for ${features.join(', ')}`)
+          }
           if (node.pending_requests > 0) details.push(`${node.pending_requests} pending request(s)`)
           if (!node.online && !node.revoked && node.last_seen_ms) {
             details.push(`last seen ${new Date(node.last_seen_ms).toISOString()}`)
@@ -545,7 +557,7 @@ function createNodeListTool() {
 function createNodeStatusTool() {
   return {
     name: 'remote_node_status',
-    description: 'Show one remote node\'s connection state, run id, capabilities, browser bridge, desktop state, pending requests and last-seen time, plus a resource snapshot (shells, tasks, tabs and desktop lock) when the node is online. Use it to diagnose a node that is offline, disconnected or misbehaving.',
+    description: 'Show one remote node\'s connection state, run id, app version, terminal dialect, compatibility, capabilities, browser bridge, desktop state, pending requests and last-seen time, plus a resource snapshot (shells, terminals, tasks, tabs and desktop lock) when the node is online. Use it to diagnose a node that is offline, outdated or misbehaving.',
     parameters: buildParamsSchema({ node_id: NODE_ID_PARAM }, []),
     output: output(renderJson),
     async execute(args, exec) {
@@ -621,9 +633,12 @@ function createNodeAdminTool() {
 function createShellTool() {
   return createActionTool({
     name: 'remote_shell',
-    description: 'Run commands on a remote Windows node through long-lived cmd.exe shells. A shell belongs to the calling DSH session and survives individual tool calls, so keep its shell_id. `exec` waits up to wait_ms (default 15 s); when the command is still running the result status is "running" with a request_id — poll with `read` and `result` instead of re-running the command. A second `exec` on a busy shell returns shell_busy.',
+    description: 'Run commands on a remote Windows node through a long-lived persistent shell. The node reports its terminal dialect as `terminal.type`; each shell reports `shell_kind` (`cmd` or `powershell`). Write the command in that shell\'s dialect and never mix cmd and PowerShell syntax. A shell belongs to the calling DSH session and survives individual tool calls, so keep its shell_id. `exec` waits up to wait_ms (default 15 s); when the command is still running the result status is "running" with a request_id — poll with `read` and `result` instead of re-running the command. A second `exec` on a busy shell returns shell_busy.',
     params: SHELL_PARAMS,
     requiredByAction: SHELL_REQUIRED,
+    beforeRequest: async ({ action, nodeId }) => {
+      if (action === 'open') await requireTerminalSupport(nodeId)
+    },
     toolTimeoutMs: 150000,
     timeoutMs: (action, rest) => (action === 'exec' ? clampInt(rest.wait_ms, 0, 120000, 15000) + 20000 : 30000),
     buildRequest(action, rest) {
@@ -687,6 +702,20 @@ function createFsTool() {
       }
     },
   })
+}
+
+/** Refuse to open a shell when the node reports a dialect this Host cannot guide. */
+async function requireTerminalSupport(nodeId) {
+  const listing = await boundController.listNodes()
+  const node = listing.nodes.find(entry => entry.node_id === nodeId)
+  if (node === undefined || node.online !== true) return
+  const type = node.terminal?.type
+  if (typeof type === 'string' && type.length > 0 && !isSupportedTerminalType(type)) {
+    throw new Error(`node "${nodeId}" reports unsupported terminal type "${type}"; update the DSH remote-nodes plugin and the Windows node app`)
+  }
+  if (node.compatibility?.supported === false) {
+    throw new Error(`node "${nodeId}" app version ${node.app ?? 'unknown'} is below the minimum supported version ${node.compatibility.min_app}; update the Windows node app`)
+  }
 }
 
 /** Refuse a transfer before sending when an online older node lacks the op. */

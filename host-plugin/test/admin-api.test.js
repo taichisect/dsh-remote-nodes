@@ -21,6 +21,8 @@ import {
 import { RemoteNodesController, ControllerError } from '../lib/controller.js'
 import { Registry } from '../lib/registry.js'
 import { createFakeContext, makeTempDir, silentLogger } from './helpers/ws-client.mjs'
+import { TERMINAL_ASSET_PREFIX } from '../lib/terminal-assets.js'
+import { TERMINAL_PATH } from '../lib/terminal-bridge.js'
 
 const OWNER = { principal: { kind: 'owner' } }
 const GUEST = { principal: { kind: 'guest' } }
@@ -328,13 +330,22 @@ test('activation: the console routes are registered owner-only beside the channe
   const fake = createFakeContext()
   try {
     apply(fake.ctx, { stateFile: temp.stateFile })
-    assert.deepEqual([...fake.routes.keys()].sort(), [STATE_PATH, PAIR_BEGIN_PATH, RENAME_PATH, DELETE_PATH].sort())
+    assert.deepEqual([...fake.routes.keys()].sort(), [
+      STATE_PATH,
+      PAIR_BEGIN_PATH,
+      RENAME_PATH,
+      DELETE_PATH,
+      `${TERMINAL_ASSET_PREFIX}/xterm.js`,
+      `${TERMINAL_ASSET_PREFIX}/xterm.css`,
+      `${TERMINAL_ASSET_PREFIX}/addon-fit.js`,
+    ].sort())
     for (const route of fake.routes.values()) {
       assert.equal(route.kind, 'exact')
       assert.equal(route.auth, 'required')
       assert.equal(typeof route.handler, 'function')
     }
     assert.equal(fake.upgrades.has('/remote-nodes/channel'), true)
+    assert.equal(fake.upgrades.has(TERMINAL_PATH), true)
   } finally {
     await fake.disposeAll()
     await temp.cleanup()

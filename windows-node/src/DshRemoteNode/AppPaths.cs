@@ -8,7 +8,7 @@ namespace DshRemoteNode;
 public static class AppPaths
 {
     public const string ProductName = "DSH Remote Node";
-    public const string AppVersion = "1.1.0";
+    public const string AppVersion = "1.3.2";
     public const int DefaultBridgePort = 47831;
 
     private static string? _dataDirOverride;

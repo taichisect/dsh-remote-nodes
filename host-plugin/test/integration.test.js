@@ -371,7 +371,10 @@ async function startPlugin({
 }
 
 /** Pair a fake node through the real pairing tool and connect it. */
-async function pairAndConnect(plugin, { label = 'A', nodeRunId = 'run_A', capabilities } = {}) {
+async function pairAndConnect(plugin, {
+  label = 'A', nodeRunId = 'run_A', capabilities,
+  app, terminal, terminals, features,
+} = {}) {
   const pairing = await plugin.runTool('remote_node_admin', { action: 'pair_begin' })
   assert.equal(pairing.ok, true)
   assert.match(pairing.pairing_code, /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/)
@@ -382,6 +385,10 @@ async function pairAndConnect(plugin, { label = 'A', nodeRunId = 'run_A', capabi
     nodeRunId,
     name: `FAKE-${label}`,
     ...(capabilities === undefined ? {} : { capabilities }),
+    ...(app === undefined ? {} : { app }),
+    ...(terminal === undefined ? {} : { terminal }),
+    ...(terminals === undefined ? {} : { terminals }),
+    ...(features === undefined ? {} : { features }),
   })
   return { node, helloOk, pairing }
 }
@@ -1003,4 +1010,84 @@ test('default state file path is used when config omits stateFile', async t => {
 test('createRemoteTools rejects a missing controller', () => {
   assert.throws(() => createRemoteTools({ controller: undefined, ctx: {} }), /Controller/)
   assert.equal(REMOTE_TOOL_NAMES.length, 11)
+})
+
+test('terminal profiles are reported and a PowerShell shell opens with its dialect', async t => {
+  const temp = await makeTempDir()
+  t.after(() => temp.cleanup())
+  const plugin = await startPlugin({ temp, attachments: createFakeAttachments() })
+  t.after(() => plugin.close())
+
+  const terminal = {
+    profile_id: 'powershell-5.1',
+    type: 'powershell',
+    variant: 'windows-powershell',
+    label: 'Windows PowerShell 5.1',
+    version: '5.1.19041.7802',
+  }
+  const paired = await pairAndConnect(plugin, {
+    label: 'PS',
+    app: 'DshRemoteNode/1.2.0',
+    terminal,
+    terminals: [{ type: 'cmd' }, terminal],
+    features: ['terminal.profiles.v1'],
+  })
+  t.after(() => paired.node.close())
+  const nodeId = paired.helloOk.node_id
+
+  paired.node.requestHandler = responderAsHandler((op, params) => {
+    if (op === 'shell.open') {
+      return {
+        shell_id: 'shell_PS_1',
+        cwd: 'C:\\Users\\fake',
+        title: 'powershell',
+        shell_kind: 'powershell',
+        terminal,
+      }
+    }
+    return createFakeNodeResponder('PS')(op, params)
+  })
+
+  const list = await plugin.runTool('remote_node_list', {})
+  const node = list.nodes.find(entry => entry.node_id === nodeId)
+  assert.equal(node.terminal.type, 'powershell')
+  assert.equal(node.terminal.version, '5.1.19041.7802')
+  assert.equal(node.compatibility.supported_features.includes('terminal.profiles.v1'), true)
+  assert.equal(node.compatibility.unsupported_features.some(entry => entry.feature === 'terminal.profiles.v1'), false)
+  const rendered = plugin.tools.get('remote_node_list').output.render({}, list)
+  assert.match(rendered[0].text, /terminal powershell 5\.1\.19041\.7802/)
+
+  const opened = await plugin.runTool('remote_shell', { node_id: nodeId, action: 'open' })
+  assert.equal(opened.ok, true)
+  assert.equal(opened.shell_kind, 'powershell')
+  assert.equal(opened.terminal.type, 'powershell')
+  assert.equal(opened.terminal.version, '5.1.19041.7802')
+})
+
+test('an unsupported terminal type is refused before opening a shell', async t => {
+  const temp = await makeTempDir()
+  t.after(() => temp.cleanup())
+  const plugin = await startPlugin({ temp, attachments: createFakeAttachments() })
+  t.after(() => plugin.close())
+
+  const paired = await pairAndConnect(plugin, {
+    label: 'BASH',
+    app: 'DshRemoteNode/1.2.0',
+    terminal: { type: 'bash', label: 'Git Bash' },
+    features: ['terminal.profiles.v1'],
+  })
+  t.after(() => paired.node.close())
+  const nodeId = paired.helloOk.node_id
+
+  let opened = 0
+  paired.node.requestHandler = responderAsHandler((op, params) => {
+    if (op === 'shell.open') opened += 1
+    return createFakeNodeResponder('BASH')(op, params)
+  })
+
+  await assert.rejects(
+    plugin.runTool('remote_shell', { node_id: nodeId, action: 'open' }),
+    /unsupported terminal type "bash"/,
+  )
+  assert.equal(opened, 0, 'no shell.open request is sent for an unsupported dialect')
 })

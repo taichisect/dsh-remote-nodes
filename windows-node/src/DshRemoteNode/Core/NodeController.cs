@@ -3,6 +3,7 @@ using DshRemoteNode.Browser;
 using DshRemoteNode.Desktop;
 using DshRemoteNode.Net;
 using DshRemoteNode.Pools;
+using DshRemoteNode.Terminal;
 
 namespace DshRemoteNode.Core;
 
@@ -33,6 +34,8 @@ public sealed class NodeController : IAsyncDisposable
     private string? _pendingPairUrl;
     private string? _pairErrorCode;
     private volatile bool _shuttingDown;
+    private volatile bool _hostSupportsTerminalProfiles = true;
+    private volatile bool _hostSupportsTerminalSidebar;
     private TrayState _trayState = TrayState.Unregistered;
 
     public NodeController(NodeSettings settings, PairCredentials? credentials, bool headless, bool testMode,
@@ -52,7 +55,11 @@ public sealed class NodeController : IAsyncDisposable
         if (bridgePortOverride is { } port && port > 0) Settings.Bridge.Port = port;
         Job = new JobObject();
         Cache = new ResultCache();
-        Shells = new ShellPool(Job);
+        Terminals = new TerminalCatalog(settings, testMode);
+        Shells = new ShellPool(Job, () => Terminals.Effective(_hostSupportsTerminalProfiles, out _));
+        TerminalSessions = new TerminalPool(Job, () => Terminals.Effective(_hostSupportsTerminalProfiles, out _));
+        TerminalSessions.Output += OnTerminalOutput;
+        TerminalSessions.Exited += OnTerminalExited;
         Files = new FilePool();
         Transfers = new FileTransferPool(() => NodeRunId);
         Desktop = new DesktopManager();
@@ -61,6 +68,8 @@ public sealed class NodeController : IAsyncDisposable
         Shells.CommandCompleted += OnShellCommandCompleted;
         Browser.StateChanged += OnBrowserStateChanged;
         Bridge.StateChanged += () => RaiseStateChanged();
+        Terminals.VersionsChanged += OnTerminalVersionsChanged;
+        _ = Task.Run(() => Terminals.ProbeAsync(_lifetime.Token));
     }
 
     public NodeSettings Settings { get; }
@@ -73,6 +82,10 @@ public sealed class NodeController : IAsyncDisposable
     public long StartedAtMs { get; }
     public JobObject Job { get; }
     public ResultCache Cache { get; }
+    public TerminalCatalog Terminals { get; }
+    public bool HostSupportsTerminalProfiles => _hostSupportsTerminalProfiles;
+    public bool HostSupportsTerminalSidebar => _hostSupportsTerminalSidebar;
+    public TerminalPool TerminalSessions { get; }
     public ShellPool Shells { get; }
     public FilePool Files { get; }
     public FileTransferPool Transfers { get; }
@@ -98,7 +111,7 @@ public sealed class NodeController : IAsyncDisposable
         if (Credentials is not { IsValid: true }) return TrayState.Unregistered;
         if (_client is not { IsConnected: true }) return TrayState.Disconnected;
         if (Desktop.IsBusy) return TrayState.DesktopBusy;
-        if (Shells.RunningCount > 0) return TrayState.TasksRunning;
+        if (Shells.RunningCount > 0 || TerminalSessions.RunningCount > 0) return TrayState.TasksRunning;
         return TrayState.Connected;
     }
 
@@ -270,7 +283,10 @@ public sealed class NodeController : IAsyncDisposable
             ("app", "DshRemoteNode/" + AppPaths.AppVersion),
             ("os", OsString()),
             ("name", Settings.NodeName),
-            ("capabilities", Capabilities()),
+            ("capabilities", CapabilitiesJson()),
+            ("terminal", Terminals.ActiveJson(_hostSupportsTerminalProfiles)),
+            ("terminals", Terminals.ListJson()),
+            ("features", FeaturesJson()),
             ("browser", Browser.BrowserStateJson()),
             ("elevated", AppPaths.IsElevated),
             ("state", "connected"),
@@ -303,7 +319,17 @@ public sealed class NodeController : IAsyncDisposable
 
     private static string OsString() => "Windows " + Environment.OSVersion.Version;
 
-    private static JsonArray Capabilities() => J.Arr("shell", "fs", "browser", "desktop", "file_transfer");
+    private JsonArray CapabilitiesJson()
+    {
+        var capabilities = J.Arr("shell", "fs", "browser", "desktop", "file_transfer");
+        if (Terminals.Profiles.Any(profile => profile.Available && profile.Type == TerminalType.Cmd))
+            capabilities.Add(JsonValue.Create("shell:cmd"));
+        if (Terminals.Profiles.Any(profile => profile.Available && profile.Type == TerminalType.PowerShell))
+            capabilities.Add(JsonValue.Create("shell:powershell"));
+        return capabilities;
+    }
+
+    private static JsonArray FeaturesJson() => J.Arr("terminal.profiles.v1", "terminal.sidebar.v1");
 
     private string BuildChannelUrl()
     {
@@ -357,6 +383,27 @@ public sealed class NodeController : IAsyncDisposable
         if (Msg.Bool(helloOk, "new_run", false)) Log.Info("host flagged new_run");
         var minApp = Msg.Str(helloOk, "min_app");
         if (!string.IsNullOrEmpty(minApp)) Log.Warn($"host requests min_app={minApp}");
+        var hostFeatures = Msg.Arr(helloOk, "features");
+        var supportsTerminalProfiles = false;
+        var supportsTerminalSidebar = false;
+        if (hostFeatures != null)
+        {
+            foreach (var entry in hostFeatures)
+            {
+                if (entry is not JsonValue value || !value.TryGetValue<string>(out var feature)) continue;
+                if (string.Equals(feature, "terminal.profiles.v1", StringComparison.Ordinal))
+                    supportsTerminalProfiles = true;
+                else if (string.Equals(feature, "terminal.sidebar.v1", StringComparison.Ordinal))
+                    supportsTerminalSidebar = true;
+            }
+        }
+        _hostSupportsTerminalProfiles = supportsTerminalProfiles;
+        _hostSupportsTerminalSidebar = supportsTerminalSidebar;
+        if (!supportsTerminalProfiles && Terminals.Active.Type != TerminalType.Cmd)
+        {
+            Log.Warn("host does not support terminal profiles; falling back to cmd");
+            _ = SendStateNotifyAsync();
+        }
         ClearError();
         RaiseStateChanged();
         return HelloOkAction.Continue;
@@ -504,6 +551,31 @@ public sealed class NodeController : IAsyncDisposable
         RaiseStateChanged();
     }
 
+    /// <summary>
+    /// Select the active terminal profile and close every existing shell. A
+    /// shell's dialect is fixed at open, so keeping old shells would leave the
+    /// node with mixed dialects after a settings change.
+    /// </summary>
+    public TerminalProfile SetTerminalProfile(string profileId)
+    {
+        var profile = Terminals.Profiles.FirstOrDefault(candidate =>
+            string.Equals(candidate.Id, profileId, StringComparison.OrdinalIgnoreCase));
+        if (profile == null) throw new OpException("not_found", $"unknown terminal profile '{profileId}'");
+        if (!profile.Available) throw new OpException("not_supported", $"terminal profile '{profile.Id}' is not available");
+        if (!string.Equals(Terminals.ActiveId, profile.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            Shells.DisposeAll();
+            if (!Terminals.SetActive(profile.Id))
+                throw new OpException("not_supported", $"terminal profile '{profile.Id}' is not available");
+            Settings.Terminal.ProfileId = profile.Id;
+            SettingsStore.Save(Settings);
+            Log.Info($"terminal profile selected id={profile.Id} type={profile.TypeKey}");
+            RaiseStateChanged();
+            _ = SendStateNotifyAsync();
+        }
+        return Terminals.Active;
+    }
+
     public void RequestReconnect()
     {
         if (Credentials is not { IsValid: true }) return;
@@ -553,6 +625,39 @@ public sealed class NodeController : IAsyncDisposable
                 RaiseStateChanged();
                 return result;
             }
+            case "terminal.open":
+            {
+                if (!_hostSupportsTerminalSidebar)
+                    throw new OpException("not_supported", "host does not support sidebar terminals");
+                var result = TerminalSessions.Open(sessionId, Msg.Str(p, "cwd"), Msg.Str(p, "title"),
+                    Msg.Int(p, "cols", 120), Msg.Int(p, "rows", 30));
+                RaiseStateChanged();
+                _ = SendStateNotifyAsync();
+                return result;
+            }
+            case "terminal.write":
+            {
+                var encoded = Msg.Str(p, "data_b64") ?? "";
+                byte[] bytes;
+                try { bytes = Convert.FromBase64String(encoded); }
+                catch { throw new OpException("bad_request", "data_b64 is not valid base64"); }
+                return TerminalSessions.Write(sessionId, Require(p, "terminal_id"), bytes);
+            }
+            case "terminal.resize":
+                return TerminalSessions.Resize(sessionId, Require(p, "terminal_id"),
+                    Msg.Int(p, "cols", 120), Msg.Int(p, "rows", 30));
+            case "terminal.read":
+                return TerminalSessions.Read(sessionId, Require(p, "terminal_id"),
+                    Msg.Long(p, "offset", 0), Msg.Int(p, "max_bytes", 65536));
+            case "terminal.close":
+            {
+                var result = TerminalSessions.Close(sessionId, Require(p, "terminal_id"));
+                RaiseStateChanged();
+                _ = SendStateNotifyAsync();
+                return result;
+            }
+            case "terminal.list":
+                return TerminalSessions.List(sessionId);
             case "fs.read":
                 return await Files.ReadAsync(p).ConfigureAwait(false);
             case "fs.write":
@@ -695,7 +800,11 @@ public sealed class NodeController : IAsyncDisposable
         ("tray_state", TrayKeyFor(_trayState)),
         ("bridges", J.Obj(("browser", Browser.BrowserStateJson()))),
         ("browser", Browser.BrowserStateJson()),
-        ("capabilities", Capabilities()));
+        ("capabilities", CapabilitiesJson()),
+        ("terminal", Terminals.ActiveJson(_hostSupportsTerminalProfiles)),
+        ("terminals", Terminals.ListJson()),
+        ("features", FeaturesJson()),
+        ("host_features", _hostSupportsTerminalProfiles ? J.Arr("terminal.profiles.v1") : J.Arr()));
 
     private JsonObject Resources()
     {
@@ -703,6 +812,12 @@ public sealed class NodeController : IAsyncDisposable
         foreach (var shell in Shells.Snapshot())
         {
             var session = Msg.Str(shell, "session_id");
+            if (!string.IsNullOrEmpty(session)) sessions.Add(session);
+        }
+        var terminalResources = TerminalSessions.ResourcesJson();
+        foreach (var terminal in terminalResources)
+        {
+            var session = Msg.Str(terminal, "session_id");
             if (!string.IsNullOrEmpty(session)) sessions.Add(session);
         }
         var tasks = new JsonArray();
@@ -718,6 +833,7 @@ public sealed class NodeController : IAsyncDisposable
         var snapshot = Bridge.StatusSnapshot();
         return J.Obj(
             ("shells", J.Arr(Shells.Snapshot())),
+            ("terminals", terminalResources),
             ("tasks", tasks),
             ("browsers", snapshot["browsers"]?.DeepClone() ?? new JsonArray()),
             ("sessions", J.Arr(sessions)),
@@ -728,6 +844,7 @@ public sealed class NodeController : IAsyncDisposable
     private JsonObject Release(string scope, string? id, string sessionId)
     {
         var releasedShells = 0;
+        var releasedTerminals = 0;
         var releasedTabs = 0;
         var releasedTransfers = 0;
         switch ((scope ?? "all").Trim().ToLowerInvariant())
@@ -735,6 +852,10 @@ public sealed class NodeController : IAsyncDisposable
             case "shell":
                 if (!string.IsNullOrEmpty(id) && Shells.CloseAny(id)) releasedShells = 1;
                 else releasedShells = Shells.CloseSessionShells(sessionId);
+                break;
+            case "terminal":
+                if (!string.IsNullOrEmpty(id) && TerminalSessions.CloseAny(id)) releasedTerminals = 1;
+                else releasedTerminals = TerminalSessions.CloseSessionTerminals(sessionId);
                 break;
             case "browser":
                 if (!string.IsNullOrEmpty(id) && long.TryParse(id, out var tabId))
@@ -763,16 +884,18 @@ public sealed class NodeController : IAsyncDisposable
                 break;
             default:
                 releasedShells = Shells.CloseSessionShells(sessionId);
+                releasedTerminals = TerminalSessions.CloseSessionTerminals(sessionId);
                 var all = Browser.ReleaseAll(sessionId);
                 releasedTabs = Msg.Int(all, "tabs", 0);
                 releasedTransfers = Transfers.AbortSession(sessionId);
                 break;
         }
-        Log.Info($"node.release scope={scope} shells={releasedShells} tabs={releasedTabs} " +
-                 $"transfers={releasedTransfers}");
+        Log.Info($"node.release scope={scope} shells={releasedShells} terminals={releasedTerminals} " +
+                 $"tabs={releasedTabs} transfers={releasedTransfers}");
         RaiseStateChanged();
         return J.Obj(("released", J.Obj(
             ("shells", releasedShells),
+            ("terminals", releasedTerminals),
             ("tabs", releasedTabs),
             ("tasks", 0),
             ("transfers", releasedTransfers))));
@@ -785,7 +908,10 @@ public sealed class NodeController : IAsyncDisposable
         ("queued", 0),
         ("running", _client?.ActiveRequests.Count ?? 0),
         ("desktop_busy", Desktop.IsBusy),
-        ("browser", Browser.BrowserStateJson()));
+        ("browser", Browser.BrowserStateJson()),
+        ("terminal", Terminals.ActiveJson(_hostSupportsTerminalProfiles)),
+        ("terminals", Terminals.ListJson()),
+        ("features", FeaturesJson()));
 
     private async Task SendStateNotifyAsync()
     {
@@ -813,6 +939,39 @@ public sealed class NodeController : IAsyncDisposable
         RaiseStateChanged();
     }
 
+    private void OnTerminalOutput(string terminalId, long offset, byte[] data)
+    {
+        var client = _client;
+        if (client is not { IsConnected: true }) return;
+        _ = SendTerminalNotifyAsync("terminal_output", J.Obj(
+            ("terminal_id", terminalId),
+            ("offset", offset),
+            ("data_b64", Convert.ToBase64String(data))));
+    }
+
+    private void OnTerminalExited(string terminalId, int? exitCode)
+    {
+        var payload = J.Obj(("terminal_id", terminalId));
+        if (exitCode != null) payload["exit_code"] = exitCode.Value;
+        _ = SendTerminalNotifyAsync("terminal_exit", payload);
+        SetTrayState(ComputeTrayState());
+        RaiseStateChanged();
+    }
+
+    private async Task SendTerminalNotifyAsync(string kind, JsonObject payload)
+    {
+        var client = _client;
+        if (client is not { IsConnected: true }) return;
+        try
+        {
+            await client.SendNotifyAsync(kind, payload).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"terminal notify failed: {ex.GetType().Name}");
+        }
+    }
+
     private async Task SendShellNotifyAsync(JsonObject payload)
     {
         var client = _client;
@@ -825,6 +984,12 @@ public sealed class NodeController : IAsyncDisposable
         {
             Log.Debug($"shell notify failed: {ex.GetType().Name}");
         }
+    }
+
+    private void OnTerminalVersionsChanged()
+    {
+        RaiseStateChanged();
+        _ = SendStateNotifyAsync();
     }
 
     private void OnBrowserStateChanged()
@@ -858,6 +1023,7 @@ public sealed class NodeController : IAsyncDisposable
         await GoingOfflineAsync("suspend", 300).ConfigureAwait(false);
         await DisposeClientAsync().ConfigureAwait(false);
         Shells.DisposeAll();
+        TerminalSessions.Dispose();
         Transfers.Reset();
         Browser.TerminateManagedBrowser();
         Cache.Clear();
@@ -932,6 +1098,14 @@ public sealed class NodeController : IAsyncDisposable
         catch (Exception ex)
         {
             Log.Exception("shell pool dispose", ex);
+        }
+        try
+        {
+            TerminalSessions.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Exception("terminal pool dispose", ex);
         }
         try
         {
@@ -1018,9 +1192,14 @@ public sealed class NodeController : IAsyncDisposable
                 ("extension_connected", bridge.ExtensionConnected),
                 ("available", Browser.BridgeAvailable))),
             ("browser", Browser.Status()),
+            ("terminal", Terminals.ActiveJson(_hostSupportsTerminalProfiles)),
+            ("terminals", Terminals.ListJson()),
+            ("features", FeaturesJson()),
             ("pools", J.Obj(
                 ("shells", Shells.Count),
                 ("shells_running", Shells.RunningCount),
+                ("terminals", TerminalSessions.Count),
+                ("terminals_running", TerminalSessions.RunningCount),
                 ("sessions", J.Arr(sessions)),
                 ("active_requests", client?.ActiveRequests.Count ?? 0),
                 ("desktop_busy", Desktop.IsBusy))),
@@ -1064,6 +1243,7 @@ public sealed class NodeController : IAsyncDisposable
     public static JsonObject OfflineStatus(NodeSettings settings, PairCredentials? credentials)
     {
         var bridgePort = settings.Bridge.Port;
+        var terminalCatalog = new TerminalCatalog(settings);
         return J.Obj(
             ("running", false),
             ("product", AppPaths.ProductName),
@@ -1096,6 +1276,9 @@ public sealed class NodeController : IAsyncDisposable
                 ("browsers", new JsonArray()),
                 ("bridge_port", bridgePort),
                 ("browser_mode", settings.BrowserMode))),
+            ("terminal", terminalCatalog.ActiveJson(true)),
+            ("terminals", terminalCatalog.ListJson()),
+            ("features", J.Arr("terminal.profiles.v1")),
             ("pools", J.Obj(
                 ("shells", 0), ("shells_running", 0), ("sessions", new JsonArray()),
                 ("active_requests", 0), ("desktop_busy", false))),

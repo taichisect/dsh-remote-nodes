@@ -3,8 +3,10 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Text.RegularExpressions;
 using DshRemoteNode.Net;
+using DshRemoteNode.Terminal;
 using DshRemoteNode.Win32;
 using Microsoft.Win32.SafeHandles;
 
@@ -129,6 +131,33 @@ public sealed class RingBuffer
     }
 }
 
+/// <summary>
+/// The OEM code page cmd.exe uses for redirected stdin/stdout. cmd switches to
+/// UTF-8 through `chcp 65001` cannot be used with a redirected stdin pipe:
+/// non-ASCII input then triggers the built-in `More?` continuation prompt.
+/// </summary>
+internal static class CmdText
+{
+    public static readonly Encoding Encoding = CreateEncoding();
+
+    private static Encoding CreateEncoding()
+    {
+        try
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            var codePage = (int)Native.GetOEMCP();
+            if (codePage <= 0) return Encoding.UTF8;
+            return Encoding.GetEncoding(codePage, EncoderFallback.ReplacementFallback,
+                DecoderFallback.ReplacementFallback);
+        }
+        catch (Exception ex)
+        {
+            Log.Exception("cmd OEM encoding", ex);
+            return Encoding.UTF8;
+        }
+    }
+}
+
 /// <summary>A persistent cmd.exe process with redirected pipes and a hidden console.</summary>
 internal sealed class ShellProcess : IDisposable
 {
@@ -137,6 +166,7 @@ internal sealed class ShellProcess : IDisposable
     private readonly FileStream _stdout;
     private readonly Task _readerTask;
     private readonly Task _waitTask;
+    private readonly ManualResetEventSlim _readGate;
     private readonly object _gate = new();
     private bool _disposed;
 
@@ -148,7 +178,8 @@ internal sealed class ShellProcess : IDisposable
     public event Action<ShellProcess>? ProcessExited;
 
     private ShellProcess(IntPtr processHandle, IntPtr threadHandle, int pid,
-        SafeFileHandle stdinWrite, SafeFileHandle stdoutRead, Action<byte[], int> onOutput)
+        SafeFileHandle stdinWrite, SafeFileHandle stdoutRead, Action<byte[], int> onOutput,
+        bool startReading = true)
     {
         Pid = pid;
         ProcessHandle = processHandle;
@@ -156,16 +187,31 @@ internal sealed class ShellProcess : IDisposable
         _onOutput = onOutput;
         _stdin = new FileStream(stdinWrite, FileAccess.Write, 16384, isAsync: false);
         _stdout = new FileStream(stdoutRead, FileAccess.Read, 16384, isAsync: false);
+        _readGate = new ManualResetEventSlim(startReading);
         _readerTask = Task.Factory.StartNew(ReadLoop, TaskCreationOptions.LongRunning);
         _waitTask = Task.Factory.StartNew(WaitLoop, TaskCreationOptions.LongRunning);
     }
+
+    /// <summary>Allow the reader thread to drain the pipe after the shell is registered in the pool.</summary>
+    public void StartReading() => _readGate.Set();
 
     public static ShellProcess Spawn(string? workingDirectory, Action<byte[], int> onOutput)
     {
         var comspec = Environment.GetEnvironmentVariable("COMSPEC");
         if (string.IsNullOrWhiteSpace(comspec) || !File.Exists(comspec))
             comspec = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        return SpawnCommand(comspec, "/Q /D /V:ON /K", workingDirectory, onOutput);
+    }
 
+    public static ShellProcess SpawnPowerShell(string executable, string token, string? workingDirectory,
+        Action<byte[], int> onOutput)
+    {
+        return SpawnCommand(executable, PowerShellStartupArguments(token), workingDirectory, onOutput, startReading: false);
+    }
+
+    private static ShellProcess SpawnCommand(string executable, string arguments, string? workingDirectory,
+        Action<byte[], int> onOutput, bool startReading = true)
+    {
         var sa = new Native.SECURITY_ATTRIBUTES
         {
             nLength = Marshal.SizeOf<Native.SECURITY_ATTRIBUTES>(),
@@ -197,21 +243,21 @@ internal sealed class ShellProcess : IDisposable
                 hStdOutput = stdoutWrite,
                 hStdError = stdoutWrite,
             };
-            var commandLine = new StringBuilder("\"" + comspec + "\" /Q /D /V:ON /K");
+            var commandLine = new StringBuilder("\"" + executable + "\" " + arguments);
             // CREATE_NEW_CONSOLE gives the shell its own (hidden) console so that
             // GenerateConsoleCtrlEvent can deliver ctrl-c/ctrl-break to its process
             // group; CREATE_NEW_PROCESS_GROUP makes it a signalable group.
             var flags = Native.CREATE_NEW_CONSOLE | Native.CREATE_NEW_PROCESS_GROUP;
-            if (!Native.CreateProcessW(comspec, commandLine, IntPtr.Zero, IntPtr.Zero, true,
+            if (!Native.CreateProcessW(executable, commandLine, IntPtr.Zero, IntPtr.Zero, true,
                     flags, IntPtr.Zero, string.IsNullOrEmpty(workingDirectory) ? null : workingDirectory,
                     ref si, out var pi))
             {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess(cmd.exe) failed");
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"CreateProcess({Path.GetFileName(executable)}) failed");
             }
 
             var stdinHandle = new SafeFileHandle(stdinWrite, ownsHandle: true);
             var stdoutHandle = new SafeFileHandle(stdoutRead, ownsHandle: true);
-            return new ShellProcess(pi.hProcess, pi.hThread, pi.dwProcessId, stdinHandle, stdoutHandle, onOutput);
+            return new ShellProcess(pi.hProcess, pi.hThread, pi.dwProcessId, stdinHandle, stdoutHandle, onOutput, startReading);
         }
         finally
         {
@@ -220,11 +266,35 @@ internal sealed class ShellProcess : IDisposable
         }
     }
 
+    private static string PowerShellStartupArguments(string token)
+    {
+        var script = $$"""
+chcp 65001 > $null
+$enc = New-Object System.Text.UTF8Encoding $false
+try { [Console]::InputEncoding = $enc } catch {}
+try { [Console]::OutputEncoding = $enc } catch {}
+$OutputEncoding = $enc
+$ProgressPreference = 'SilentlyContinue'
+$global:__DSHNODE_TOKEN = '{{token}}'
+function prompt {
+  $ok = $?
+  $ec = $LASTEXITCODE
+  Write-Host -NoNewline ("__DSHNODE_PROMPT_{0}__ {1} {2}`n" -f $global:__DSHNODE_TOKEN, $ok, $ec)
+  $global:LASTEXITCODE = $null
+  "PS> "
+}
+Write-Host -NoNewline ("__DSHNODE_READY_{0}__`n" -f $global:__DSHNODE_TOKEN)
+""";
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        return "-NoLogo -NoProfile -NoExit -EncodedCommand " + encoded;
+    }
+
     private void ReadLoop()
     {
         var buffer = new byte[16384];
         try
         {
+            _readGate.Wait();
             while (true)
             {
                 var n = _stdout.Read(buffer, 0, buffer.Length);
@@ -366,6 +436,14 @@ internal sealed class ShellProcess : IDisposable
         }
         try
         {
+            _readGate.Set();
+        }
+        catch
+        {
+            // ignore
+        }
+        try
+        {
             _stdin.Dispose();
         }
         catch
@@ -413,7 +491,7 @@ internal sealed class ShellCommandRecord
 }
 
 /// <summary>One long-lived cmd.exe owned by exactly one DSH session.</summary>
-public sealed class Shell : IDisposable
+public sealed class Shell : IShellSession
 {
     private const int BufferCapacity = 1024 * 1024;
     private static readonly Regex NoiseMarker = new(@"__DSHNODE_MARK_[0-9a-f]{6,40}__ ?-?\d*\r?\n?", RegexOptions.Compiled);
@@ -423,7 +501,7 @@ public sealed class Shell : IDisposable
     private readonly RingBuffer _buffer = new(BufferCapacity);
     private readonly ShellProcess _process;
     private readonly PoolShellOwner _owner;
-    private readonly System.Text.Decoder _decoder = new UTF8Encoding(false).GetDecoder();
+    private readonly System.Text.Decoder _decoder = CmdText.Encoding.GetDecoder();
     private readonly char[] _charBuffer = new char[16384];
     private string _scanTail = "";
     private bool _gap;
@@ -437,12 +515,14 @@ public sealed class Shell : IDisposable
     private long _streamLen;
     private long _promptCountedUntil;
 
-    internal Shell(string shellId, string sessionId, string title, string cwd, ShellProcess process, PoolShellOwner owner)
+    internal Shell(string shellId, string sessionId, string title, string cwd, TerminalProfile terminal,
+        ShellProcess process, PoolShellOwner owner)
     {
         ShellId = shellId;
         SessionId = sessionId;
         Title = title;
         Cwd = cwd;
+        Terminal = terminal;
         _process = process;
         _owner = owner;
         CreatedAt = DateTimeOffset.Now;
@@ -451,6 +531,7 @@ public sealed class Shell : IDisposable
 
     public string ShellId { get; }
     public string SessionId { get; }
+    public TerminalProfile Terminal { get; }
     public string Title { get; private set; }
     public string Cwd { get; private set; }
     public DateTimeOffset CreatedAt { get; }
@@ -504,7 +585,7 @@ public sealed class Shell : IDisposable
             _streamLen = 0;
             _promptCountedUntil = 0;
         }
-        _process.WriteText("chcp 65001 >NUL\r\nprompt __DSHNODE_PROMPT_" + _bootPromptToken + "__$G\r\necho __DSHNODE_READY_" + token + "__\r\n");
+        WriteCommand("prompt __DSHNODE_PROMPT_" + _bootPromptToken + "__$G\r\necho __DSHNODE_READY_" + token + "__\r\n");
         var completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
         if (completed != tcs.Task)
             throw new OpException("timeout", "shell did not become ready in time");
@@ -524,7 +605,7 @@ public sealed class Shell : IDisposable
         }
     }
 
-    internal void OnOutput(byte[] data, int count)
+    public void OnOutput(byte[] data, int count)
     {
         var chars = _charBuffer;
         int charCount;
@@ -542,8 +623,8 @@ public sealed class Shell : IDisposable
             }
             catch
             {
-                charCount = Encoding.UTF8.GetCharCount(data, 0, count);
-                chars = Encoding.UTF8.GetChars(data, 0, count);
+                charCount = CmdText.Encoding.GetCharCount(data, 0, count);
+                chars = CmdText.Encoding.GetChars(data, 0, count);
             }
 
             var appendBytes = Encoding.UTF8.GetBytes(chars, 0, charCount);
@@ -656,7 +737,7 @@ public sealed class Shell : IDisposable
         {
             try
             {
-                _process.WriteText("echo __DSHNODE_MARK_" + writeMarker + "__ %ERRORLEVEL%\r\n");
+                WriteCommand("echo __DSHNODE_MARK_" + writeMarker + "__ %ERRORLEVEL%\r\n");
             }
             catch
             {
@@ -717,7 +798,10 @@ public sealed class Shell : IDisposable
 
     // ---------------------------------------------------------------- commands
 
-    internal async Task<JsonObject> ExecAsync(string requestId, string command, int waitMs, CancellationToken ct)
+    /// <summary>Write command bytes in cmd's OEM code page, not UTF-8.</summary>
+    private void WriteCommand(string text) => _process.WriteRaw(CmdText.Encoding.GetBytes(text));
+
+    public async Task<JsonObject> ExecAsync(string requestId, string command, int waitMs, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(command)) throw new OpException("bad_request", "command is required");
         waitMs = Math.Clamp(waitMs <= 0 ? 15000 : waitMs, 1000, 120000);
@@ -756,8 +840,8 @@ public sealed class Shell : IDisposable
             // shell.write input freely. `vol` resets ERRORLEVEL so builtins that do
             // not set it report success; delayed expansion is not used, keeping normal
             // cmd semantics for `!` in user commands.
-            _process.WriteText("prompt __DSHNODE_PROMPT_" + record.PromptToken + "__$G\r\n");
-            _process.WriteText("vol >nul & " + command + " & prompt __DSHNODE_PROMPT_" + record.PromptToken + "__$G\r\n");
+            WriteCommand("prompt __DSHNODE_PROMPT_" + record.PromptToken + "__$G\r\n");
+            WriteCommand("vol >nul & " + command + " & prompt __DSHNODE_PROMPT_" + record.PromptToken + "__$G\r\n");
         }
         catch (OpException)
         {
@@ -799,13 +883,15 @@ public sealed class Shell : IDisposable
         var result = J.Obj(
             ("request_id", requestId),
             ("status", status),
-            ("output_gap", outputGap));
+            ("output_gap", outputGap),
+            ("shell_kind", Terminal.TypeKey),
+            ("terminal", Terminal.ToActiveJson(null)));
         if (exitCode != null) result["exit_code"] = exitCode.Value;
         if (output.Length > 0) result["output"] = output;
         return result;
     }
 
-    internal JsonObject Read(string sessionId, string shellId, int maxBytes)
+    public JsonObject Read(string sessionId, string shellId, int maxBytes)
     {
         if (maxBytes <= 0) maxBytes = 256 * 1024;
         maxBytes = Math.Min(maxBytes, 1024 * 1024);
@@ -851,7 +937,7 @@ public sealed class Shell : IDisposable
         return text;
     }
 
-    internal JsonObject Result()
+    public JsonObject Result()
     {
         lock (_gate)
         {
@@ -869,17 +955,17 @@ public sealed class Shell : IDisposable
         }
     }
 
-    internal JsonObject Write(string data, bool newline)
+    public JsonObject Write(string data, bool newline)
     {
         var payload = data ?? "";
         if (newline) payload += "\r\n";
         // Raw stdin for interactive programs. Completion is detected from the
         // command prompt, so no marker line is injected into the input stream.
-        _process.WriteText(payload);
+        WriteCommand(payload);
         return J.Obj(("written", payload.Length));
     }
 
-    internal JsonObject Signal(string signal)
+    public JsonObject Signal(string signal)
     {
         switch ((signal ?? "").Trim().ToLowerInvariant())
         {
@@ -906,7 +992,7 @@ public sealed class Shell : IDisposable
         return J.Obj(("delivered", true));
     }
 
-    internal JsonObject ListEntry()
+    public JsonObject ListEntry()
     {
         lock (_gate)
         {
@@ -918,16 +1004,18 @@ public sealed class Shell : IDisposable
                 ("session_id", SessionId),
                 ("created_at", CreatedAt.ToString("o")),
                 ("unread_bytes", _buffer.Count),
-                ("gap", _gap));
+                ("gap", _gap),
+                ("shell_kind", Terminal.TypeKey),
+                ("terminal", Terminal.ToActiveJson(null)));
         }
     }
 
-    internal void SetTitle(string? title)
+    public void SetTitle(string? title)
     {
         if (!string.IsNullOrWhiteSpace(title)) Title = title.Trim();
     }
 
-    internal void SetCwd(string cwd) => Cwd = cwd;
+    public void SetCwd(string cwd) => Cwd = cwd;
 
     public void Dispose()
     {
@@ -955,21 +1043,51 @@ public sealed class Shell : IDisposable
     }
 }
 
+/// <summary>Common surface the pool and the command records need from one shell dialect.</summary>
+public interface IShellSession : IDisposable
+{
+    string ShellId { get; }
+    string SessionId { get; }
+    string Title { get; }
+    string Cwd { get; }
+    int Pid { get; }
+    bool IsClosed { get; }
+    bool HasRunningCommand { get; }
+    int UnreadBytes { get; }
+    bool Gap { get; }
+    TerminalProfile Terminal { get; }
+    Task StartAsync(int timeoutMs = 10000);
+    Task<JsonObject> ExecAsync(string requestId, string command, int waitMs, CancellationToken ct);
+    JsonObject Read(string sessionId, string shellId, int maxBytes);
+    JsonObject Result();
+    JsonObject Write(string data, bool newline);
+    JsonObject Signal(string signal);
+    JsonObject ListEntry();
+    void SetTitle(string? title);
+    void SetCwd(string cwd);
+    void OnOutput(byte[] data, int count);
+}
+
 /// <summary>Callbacks from a shell to the pool (avoids capturing the pool in the shell).</summary>
 internal interface PoolShellOwner
 {
-    void OnCommandCompleted(Shell shell, ShellCommandRecord record);
+    void OnCommandCompleted(IShellSession shell, ShellCommandRecord record);
 }
 
-/// <summary>Pool of persistent cmd.exe shells keyed by DSH session.</summary>
+/// <summary>Pool of persistent shells keyed by DSH session.</summary>
 public sealed class ShellPool : IDisposable, PoolShellOwner
 {
-    private readonly Dictionary<string, Shell> _shells = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IShellSession> _shells = new(StringComparer.Ordinal);
     private readonly object _gate = new();
     private readonly JobObject _job;
+    private readonly Func<TerminalProfile> _terminal;
     private bool _disposed;
 
-    public ShellPool(JobObject job) => _job = job;
+    public ShellPool(JobObject job, Func<TerminalProfile> terminal)
+    {
+        _job = job;
+        _terminal = terminal;
+    }
 
     /// <summary>Raised when a long-running command completes asynchronously.</summary>
     internal event Action<string, ShellCommandRecord>? CommandCompleted;
@@ -986,7 +1104,7 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
     {
         get
         {
-            List<Shell> copy;
+            List<IShellSession> copy;
             lock (_gate) copy = _shells.Values.ToList();
             return copy.Count(s => s.HasRunningCommand);
         }
@@ -999,20 +1117,32 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
         if (workDir != null && !Directory.Exists(workDir))
             throw new OpException("not_found", "working directory does not exist");
         var shellId = "sh_" + Guid.NewGuid().ToString("n")[..12];
+        var terminal = _terminal();
+        var effectiveCwd = workDir ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var effectiveTitle = string.IsNullOrWhiteSpace(title) ? terminal.Label : title.Trim();
         ShellProcess process;
+        IShellSession shell;
         try
         {
-            process = ShellProcess.Spawn(workDir, (data, count) => OnShellOutput(shellId, data, count));
+            if (terminal.Type == TerminalType.PowerShell)
+            {
+                var token = Guid.NewGuid().ToString("n")[..12];
+                process = ShellProcess.SpawnPowerShell(terminal.Executable, token, workDir,
+                    (data, count) => OnShellOutput(shellId, data, count));
+                shell = new PowerShellShell(shellId, sessionId, effectiveTitle, effectiveCwd, terminal, token, process, this);
+            }
+            else
+            {
+                process = ShellProcess.Spawn(workDir, (data, count) => OnShellOutput(shellId, data, count));
+                shell = new Shell(shellId, sessionId, effectiveTitle, effectiveCwd, terminal, process, this);
+            }
+            _job.Assign(process.ProcessHandle);
         }
         catch (Exception ex)
         {
             Log.Exception("shell spawn", ex);
-            throw new OpException("internal", "failed to start cmd.exe");
+            throw new OpException("internal", $"failed to start {terminal.TypeKey}");
         }
-        _job.Assign(process.ProcessHandle);
-        var effectiveCwd = workDir ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var shell = new Shell(shellId, sessionId, string.IsNullOrWhiteSpace(title) ? "cmd" : title.Trim(),
-            effectiveCwd, process, this);
         lock (_gate)
         {
             if (_disposed)
@@ -1036,17 +1166,18 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
             ("shell_id", shellId),
             ("cwd", effectiveCwd),
             ("title", shell.Title),
-            ("shell_kind", "cmd"));
+            ("shell_kind", shell.Terminal.TypeKey),
+            ("terminal", shell.Terminal.ToActiveJson(null)));
     }
 
     private void OnShellOutput(string shellId, byte[] data, int count)
     {
-        Shell? shell;
+        IShellSession? shell;
         lock (_gate) _shells.TryGetValue(shellId, out shell);
         shell?.OnOutput(data, count);
     }
 
-    void PoolShellOwner.OnCommandCompleted(Shell shell, ShellCommandRecord record)
+    void PoolShellOwner.OnCommandCompleted(IShellSession shell, ShellCommandRecord record)
     {
         try
         {
@@ -1058,9 +1189,9 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
         }
     }
 
-    public Shell Get(string sessionId, string shellId)
+    public IShellSession Get(string sessionId, string shellId)
     {
-        Shell? shell;
+        IShellSession? shell;
         lock (_gate) _shells.TryGetValue(shellId ?? "", out shell);
         if (shell == null || shell.SessionId != sessionId)
             throw new OpException("shell_not_found", "no shell with this id in the current session");
@@ -1069,14 +1200,14 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
 
     public List<JsonObject> List(string sessionId)
     {
-        List<Shell> copy;
+        List<IShellSession> copy;
         lock (_gate) copy = _shells.Values.Where(s => s.SessionId == sessionId).ToList();
         return copy.Select(s => s.ListEntry()).ToList();
     }
 
     public List<JsonObject> Snapshot()
     {
-        List<Shell> copy;
+        List<IShellSession> copy;
         lock (_gate) copy = _shells.Values.ToList();
         return copy.Select(s => s.ListEntry()).ToList();
     }
@@ -1106,7 +1237,7 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
         return J.Obj(("closed", true));
     }
 
-    private void CloseShell(Shell shell)
+    private void CloseShell(IShellSession shell)
     {
         lock (_gate) _shells.Remove(shell.ShellId);
         Log.Info($"shell close id={shell.ShellId}");
@@ -1116,7 +1247,7 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
     /// <summary>Close every shell owned by a session (node.release scope=shell).</summary>
     public int CloseSessionShells(string sessionId)
     {
-        List<Shell> targets;
+        List<IShellSession> targets;
         lock (_gate) targets = _shells.Values.Where(s => s.SessionId == sessionId).ToList();
         foreach (var shell in targets) CloseShell(shell);
         return targets.Count;
@@ -1125,7 +1256,7 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
     /// <summary>Kill all shells but keep the pool usable (system suspend).</summary>
     public void DisposeAll()
     {
-        List<Shell> copy;
+        List<IShellSession> copy;
         lock (_gate)
         {
             copy = _shells.Values.ToList();
@@ -1138,7 +1269,7 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
     /// <summary>Owner tray panel: close a shell by id across sessions.</summary>
     public bool CloseAny(string shellId)
     {
-        Shell? shell;
+        IShellSession? shell;
         lock (_gate) _shells.TryGetValue(shellId ?? "", out shell);
         if (shell == null) return false;
         CloseShell(shell);
@@ -1147,7 +1278,7 @@ public sealed class ShellPool : IDisposable, PoolShellOwner
 
     public void Dispose()
     {
-        List<Shell> copy;
+        List<IShellSession> copy;
         lock (_gate)
         {
             _disposed = true;

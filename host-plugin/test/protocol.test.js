@@ -69,6 +69,20 @@ test('validateHello accepts and normalizes register and pair hellos', () => {
   assert.deepEqual(register.hello.capabilities, ['shell', 'fs', 'browser', 'desktop'])
   assert.deepEqual(register.hello.browser, { bridge_port: 47831, extension_connected: true })
   assert.equal(register.hello.elevated, true)
+  assert.deepEqual(register.hello.terminal, null)
+  assert.deepEqual(register.hello.terminals, [])
+  assert.deepEqual(register.hello.features, [])
+
+  const withTerminal = P.validateHello(registerHello({
+    terminal: { type: 'PowerShell', version: '5.1.19041.7802', label: 'Windows PowerShell 5.1' },
+    terminals: [{ type: 'cmd' }, { type: 'powershell' }],
+    features: ['Terminal.Profiles.V1', 'terminal.profiles.v1'],
+  }))
+  assert.equal(withTerminal.ok, true)
+  assert.equal(withTerminal.hello.terminal.type, 'powershell')
+  assert.equal(withTerminal.hello.terminal.version, '5.1.19041.7802')
+  assert.deepEqual(withTerminal.hello.terminals.map(entry => entry.type), ['cmd', 'powershell'])
+  assert.deepEqual(withTerminal.hello.features, ['terminal.profiles.v1'])
 
   const pair = P.validateHello(pairHello({ pairing_code: 'abcd efgh' }))
   assert.equal(pair.ok, true)
@@ -156,11 +170,15 @@ test('validateNotify and validatePingPong handle advisory fields', () => {
     running: 1,
     desktop_busy: true,
     browser: { bridge_port: 47831, extension_connected: false },
+    terminal: { type: 'cmd', label: 'Command Prompt' },
+    terminals: [{ type: 'cmd' }, { type: 'powershell' }],
   })
   assert.equal(notify.ok, true)
   assert.equal(notify.notify.queued, 2)
   assert.equal(notify.notify.desktopBusy, true)
   assert.equal(notify.notify.browser.extension_connected, false)
+  assert.equal(notify.notify.terminal.type, 'cmd')
+  assert.deepEqual(notify.notify.terminals.map(entry => entry.type), ['cmd', 'powershell'])
 
   const unknownKind = P.validateNotify({ v: 1, type: 'notify', kind: 'future_kind' })
   assert.equal(unknownKind.ok, true, 'unknown notify kinds stay forward compatible')
@@ -199,6 +217,7 @@ test('builders emit protocol v1 envelopes with the documented fields', () => {
   assert.equal(helloOk.token, 'secret')
   assert.equal(helloOk.new_run, true)
   assert.equal(helloOk.heartbeat_ms, 20000)
+  assert.equal(helloOk.features.includes('terminal.profiles.v1'), true)
 
   const registerHelloOk = P.buildHelloOk({ instanceId: 'inst_1', nodeId: 'node_1' })
   assert.equal('token' in registerHelloOk, false, 'register hello_ok never carries a token')

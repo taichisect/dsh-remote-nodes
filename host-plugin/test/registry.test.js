@@ -298,3 +298,50 @@ test('a corrupt state file is preserved and the registry starts empty', async ()
     await temp.cleanup()
   }
 })
+
+test('terminal profiles, lists and features persist and update', async () => {
+  const temp = await makeTempDir()
+  try {
+    const registry = createRegistry(temp)
+    await registry.ready
+    const created = await registry.createPairedNode({
+      name: 'DESKTOP-TERM',
+      appVersion: 'DshRemoteNode/1.2.0',
+      terminal: { type: 'powershell', variant: 'windows-powershell', label: 'Windows PowerShell 5.1', version: '5.1.19041.7802' },
+      terminals: [{ type: 'cmd' }, { type: 'powershell' }],
+      features: ['terminal.profiles.v1'],
+      nodeRunId: 'run_terminal_1',
+    })
+    assert.equal(created.node.terminal.type, 'powershell')
+    assert.equal(created.node.terminals.length, 2)
+    assert.deepEqual(created.node.features, ['terminal.profiles.v1'])
+
+    const connected = registry.markConnected(created.nodeId, {
+      nodeRunId: 'run_terminal_1',
+      os: 'Windows 10.0.19045',
+      app: 'DshRemoteNode/1.2.0',
+      capabilities: ['shell'],
+      terminal: { type: 'cmd', label: 'Command Prompt' },
+      terminals: [{ type: 'cmd' }],
+      features: [],
+    })
+    assert.equal(connected.node.terminal.type, 'cmd')
+    assert.deepEqual(connected.node.features, [])
+
+    const updated = registry.updateTerminal(created.nodeId, {
+      type: 'powershell', label: 'Windows PowerShell 5.1', version: '5.1.19041.7802',
+    }, [{ type: 'cmd' }, { type: 'powershell' }])
+    assert.equal(updated.terminal.type, 'powershell')
+    assert.equal(updated.terminals.length, 2)
+
+    const reopened = createRegistry(temp)
+    await reopened.ready
+    const persisted = reopened.listNodes().find(node => node.node_id === created.nodeId)
+    assert.equal(persisted.terminal.type, 'powershell')
+    assert.equal(persisted.terminal.version, '5.1.19041.7802')
+    await registry.dispose()
+    await reopened.dispose()
+  } finally {
+    await temp.cleanup()
+  }
+})

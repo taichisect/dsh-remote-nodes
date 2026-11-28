@@ -83,10 +83,24 @@ Chrome 扩展只向本机节点应用提供浏览器能力。
   "token": "<base64url secret>",
   "instance_id": "<instance id the node was paired with>",
   "node_run_id": "run_<random hex>",
-  "app": "DshRemoteNode/1.1.0",
+  "app": "DshRemoteNode/1.3.0",
   "os": "Windows 10.0.19045",
   "name": "DESKTOP-01",
-  "capabilities": ["shell", "fs", "browser", "desktop", "file_transfer"],
+  "capabilities": ["shell", "shell:cmd", "shell:powershell", "fs", "browser", "desktop", "file_transfer"],
+  "terminal": {
+    "profile_id": "powershell-5.1",
+    "type": "powershell",
+    "variant": "windows-powershell",
+    "label": "Windows PowerShell 5.1",
+    "version": "5.1.19041.7802",
+    "degraded": null,
+    "assumed": false
+  },
+  "terminals": [
+    { "profile_id": "cmd", "type": "cmd", "variant": "cmd", "label": "Command Prompt", "available": true },
+    { "profile_id": "powershell-5.1", "type": "powershell", "variant": "windows-powershell", "label": "Windows PowerShell 5.1", "available": true }
+  ],
+  "features": ["terminal.profiles.v1", "terminal.sidebar.v1"],
   "browser": { "bridge_port": 47831, "extension_connected": true },
   "elevated": true,
   "state": "connected",
@@ -105,10 +119,24 @@ Chrome 扩展只向本机节点应用提供浏览器能力。
   "mode": "pair",
   "pairing_code": "ABCD-EFGH",
   "node_run_id": "run_<random hex>",
-  "app": "DshRemoteNode/1.1.0",
+  "app": "DshRemoteNode/1.3.0",
   "os": "Windows 10.0.19045",
   "name": "DESKTOP-01",
-  "capabilities": ["shell", "fs", "browser", "desktop", "file_transfer"],
+  "capabilities": ["shell", "shell:cmd", "shell:powershell", "fs", "browser", "desktop", "file_transfer"],
+  "terminal": {
+    "profile_id": "powershell-5.1",
+    "type": "powershell",
+    "variant": "windows-powershell",
+    "label": "Windows PowerShell 5.1",
+    "version": "5.1.19041.7802",
+    "degraded": null,
+    "assumed": false
+  },
+  "terminals": [
+    { "profile_id": "cmd", "type": "cmd", "variant": "cmd", "label": "Command Prompt", "available": true },
+    { "profile_id": "powershell-5.1", "type": "powershell", "variant": "windows-powershell", "label": "Windows PowerShell 5.1", "available": true }
+  ],
+  "features": ["terminal.profiles.v1", "terminal.sidebar.v1"],
   "browser": { "bridge_port": 47831, "extension_connected": false },
   "elevated": true,
   "state": "connected",
@@ -131,15 +159,47 @@ Chrome 扩展只向本机节点应用提供浏览器能力。
   "node_id": "node_0123456789abcdef",
   "token": "<only in pair mode: the issued secret>",
   "heartbeat_ms": 20000,
-  "new_run": true
+  "new_run": true,
+  "features": ["terminal.profiles.v1", "terminal.sidebar.v1"]
 }
 ```
 
 - `token` **只在配对模式的 `hello_ok`** 中出现；注册模式绝不会回显。
+- `features` 是 Host 支持的可选能力列表；节点据此决定是否启用终端 profile。缺失时节点按旧 Host 处理并回退 cmd。
+- 旧节点可以省略 `terminal`、`terminals` 和 `features`；Host 按“仅 cmd”处理。新节点上报的 `terminal` 是 active profile，`terminals` 是可用 profile 列表。
 - 当 Host 之前没见过该节点当前的 `node_run_id` 时，`new_run` 为 `true`。节点必须丢弃
   自身旧的每会话资源句柄（节点已经重启或唤醒，按契约其执行池为空）。
 - `hello_ok` 之后，Host 对保留的 request id 发起 probe（见 3.5），并发送 `host_state`
   （见 3.6）。
+
+### 3.2.1 终端 profile 与兼容字段
+
+节点只上报它实际可以启动的终端 profile。当前 type 取值：
+
+- `cmd`：持久的 `cmd.exe` 行式 Shell。
+- `powershell`：持久的 Windows PowerShell 5.1 行式 Shell。
+- `bash`：预留给后续的 MSYS2；当前版本不发送，Host 遇到未知 type 会拒绝打开 Shell。
+
+`terminal` 是 active profile，字段为：
+
+- `profile_id`：稳定的 profile id，例如 `powershell-5.1`、`cmd`。
+- `type` / `variant`：方言键与实现变体；PowerShell 5.1 为 `windows-powershell`。
+- `label` / `version`：显示名和探测到的版本；版本探测失败时 `version` 为 `null`。
+- `degraded`：节点回退原因，例如 `host_unsupported`、`legacy_node`；正常为 `null`。
+- `assumed`：Host 为旧节点推断的 cmd 描述；真实节点上报 false。
+
+`terminals` 是可用 profile 列表，每项含 `profile_id`、`type`、`variant`、`label`、`version`、
+`available`；不可用时可带 `reason`。`node.info` 返回完整列表，`hello` 可以只带 active + 小列表。
+
+`features` 是能力列表。节点 1.2.0 起上报 `terminal.profiles.v1`，1.3.0 起同时上报
+`terminal.sidebar.v1`；Host 1.5.0 起同时上报两者。Host 的 `hello_ok.features` 缺失
+`terminal.profiles.v1` 时，节点必须回退 cmd 并上报 `degraded: "host_unsupported"`；缺失
+`terminal.sidebar.v1` 时不得接受 `terminal.open`。旧节点缺少整个字段时，Host 按“仅 cmd、
+无侧栏终端”处理。
+
+Host 在节点列表和 `remote_node_status` 中返回兼容性摘要（`app_version`、`supported_features`、
+`unsupported_features`、`min_app`），并在 `remote_shell.open` / 侧栏终端桥打开前校验能力；
+低于最低版本或未知方言的节点不会被静默使用。侧栏终端最低节点 1.3.0、最低 Host 1.5.0。
 
 ### 3.3 `hello_error`（host → node，随后关闭）
 
@@ -256,12 +316,27 @@ Host 每 `heartbeat_ms` 发送一次 `ping`；节点用相同 nonce 回复 `pong
   "queued": 1,
   "running": 2,
   "desktop_busy": false,
-  "browser": { "bridge_port": 47831, "extension_connected": true }
+  "browser": { "bridge_port": 47831, "extension_connected": true },
+  "terminal": {
+    "profile_id": "powershell-5.1",
+    "type": "powershell",
+    "variant": "windows-powershell",
+    "label": "Windows PowerShell 5.1",
+    "version": "5.1.19041.7802",
+    "degraded": null
+  },
+  "terminals": [
+    { "profile_id": "cmd", "type": "cmd", "variant": "cmd", "label": "Command Prompt", "available": true },
+    { "profile_id": "powershell-5.1", "type": "powershell", "variant": "windows-powershell", "label": "Windows PowerShell 5.1", "available": true }
+  ],
+  "features": ["terminal.profiles.v1", "terminal.sidebar.v1"]
 }
 ```
 
 用于在 `remote_node_status` 中镜像托盘状态，以及标记 shell 结果已就绪。`kind` 取值：
-`state_changed`、`shell_state`、`browser_state`、`pairing_revoked`、`going_offline`。
+`state_changed`、`shell_state`、`browser_state`、`pairing_revoked`、`going_offline`，以及侧栏终端
+的 `terminal_output`（`terminal_id`、`offset`、`data_b64`）和 `terminal_exit`
+（`terminal_id`、`exit_code?`）。`terminal_output` 是原始 VT 字节的 base64 块。
 
 ## 4. 操作
 
@@ -270,11 +345,14 @@ Host 每 `heartbeat_ms` 发送一次 `ping`；节点用相同 nonce 回复 `pong
 
 ### 4.1 Shell 池（`shell.*`）
 
-每个 shell 都是节点拥有的长期 `cmd.exe` 子进程。一个 shell 只属于一个 DSH 会话。
-一个会话可以拥有多个 shell；一个 shell 忙碌时，其他命令使用另一个 shell。
+每个 shell 都是节点拥有的长期行式终端子进程，方言由节点当前 active profile 决定（默认
+Windows PowerShell 5.1，也可为 cmd）。一个 shell 只属于一个 DSH 会话。一个会话可以拥有
+多个 shell；一个 shell 忙碌时，其他命令使用另一个 shell。节点切换 active profile 时会关闭
+该节点上所有现有 shell，因为 shell 的方言在打开时固定。
 
-- `shell.open` — `params: { cwd?, title? }` → `{ shell_id, cwd, title, shell_kind: "cmd" }`
-- `shell.exec` — `params: { shell_id, command, wait_ms? }` → `{ request_id, status, exit_code?, output?, output_gap? }`
+- `shell.open` — `params: { cwd?, title? }` → `{ shell_id, cwd, title, shell_kind, terminal }`
+  - `shell_kind` 是 `cmd` 或 `powershell`；`terminal` 是该 shell 固定的 profile 描述。
+- `shell.exec` — `params: { shell_id, command, wait_ms? }` → `{ request_id, status, exit_code?, output?, output_gap?, shell_kind, terminal }`
   - 把命令写入 shell 的 stdin，最多等待 `wait_ms`（默认 15000，节点上限 120000）。若完成，
     返回 `status: "completed" | "failed"` 并包含自上次读取以来的最后一段输出（有界）。
     否则返回 `status: "running"` 和已产生的输出；调用方之后使用 `shell.read` /
@@ -291,7 +369,7 @@ Host 每 `heartbeat_ms` 发送一次 `ping`；节点用相同 nonce 回复 `pong
 - `shell.signal` — `params: { shell_id, signal: "ctrl-c" | "ctrl-break" | "kill" }` → `{ delivered }`
   - `ctrl-c`/`ctrl-break` 向 shell 的进程组发送控制台控制事件；如果平台拒绝，节点返回
     `{ delivered: false, code: "no_console" }`，调用方可以改用 `kill`。
-- `shell.list` — `params: {}` → `{ shells: [ { shell_id, title, cwd, status, session_id, created_at, unread_bytes, gap } ] }`
+- `shell.list` — `params: {}` → `{ shells: [ { shell_id, title, cwd, status, session_id, created_at, unread_bytes, gap, shell_kind, terminal } ] }`
 - `shell.close` — `params: { shell_id }` → `{ closed }`（终止该 shell 进程树，不影响其他 shell）
 
 输出/结果缓存规则：
@@ -301,6 +379,29 @@ Host 每 `heartbeat_ms` 发送一次 `ping`；节点用相同 nonce 回复 `pong
 - 长任务持续输出；完成时设置 `status: "completed" | "failed"` 并更新 `shell.result`。
 - 节点正常退出会终止所有 shell 及其进程树；崩溃时只要求节点能力停止，残留 shell
   按设计是允许的。
+
+### 4.1.1 侧栏终端（`terminal.*`）
+
+侧栏终端与 `shell.*` 的行式 Shell 不同：每个 terminal 是独立 ConPTY，输出是原始 VT 字节流，
+支持全屏程序、resize 和通过输入字节实现 Ctrl-C。它们不供模型工具使用，只由 Host 的
+owner-only WebSocket 桥驱动；资源以 `terminals` 出现在 `node.resources`，释放 scope 为
+`terminal`。一个 DSH 会话可以同时打开多个 terminal。
+
+- `terminal.open` — `params: { cwd?, title?, cols?, rows? }` →
+  `{ terminal_id, title, cwd, pid, cols, rows, status, terminal }`
+  - 仅在双方协商 `terminal.sidebar.v1` 后可用；节点使用当前 active profile。
+- `terminal.write` — `params: { terminal_id, data_b64 }` → `{ written }`
+- `terminal.resize` — `params: { terminal_id, cols, rows }` → `{ cols, rows }`
+- `terminal.read` — `params: { terminal_id, offset?, max_bytes? }` →
+  `{ terminal_id, offset, next_offset, data_b64, gap, eof, status, exit_code?, cols, rows }`
+  - `offset` 是从终端首字节起的绝对偏移；节点为每个 terminal 保留有界原始输出
+    （当前 2 MiB）。`gap: true` 表示请求位置已被丢弃，返回从最早可用位置开始的数据；
+    `eof` 表示进程已退出。该读取不消费缓冲，可用于重连重放。
+- `terminal.close` — `params: { terminal_id }` → `{ closed: true }`
+- `terminal.list` — `params: {}` → `{ terminals: [...] }`
+- 通知：`terminal_output`（`terminal_id`、`offset`、`data_b64`）和
+  `terminal_exit`（`terminal_id`、`exit_code?`）。`terminal_output` 的 `offset` 是该块首字节的
+  绝对偏移。
 
 ### 4.2 文件系统池（`fs.*`）
 
@@ -371,12 +472,16 @@ Host 每 `heartbeat_ms` 发送一次 `ping`；节点用相同 nonce 回复 `pong
 
 ### 4.5 节点控制（`node.*`）
 
-- `node.info` — `{}` → `{ node_id, node_run_id, app_version, os, elevated, autostart, uptime_ms, tray_state, bridges, browser, capabilities }`
-- `node.resources` — `{}` → `{ shells: [...], tasks: [...], browsers: [...], sessions: [...], transfers: [ { transfer_id, session_id, direction, status, path, size, next_offset, started_at_ms } ], desktop_lock: { held, session_id?, request_id?, op?, since_ms? } }`
+- `node.info` — `{}` → `{ node_id, node_run_id, app_version, os, elevated, autostart, uptime_ms, tray_state, bridges, browser, capabilities, terminal, terminals, features, host_features }`
+- `node.resources` — `{}` → `{ shells: [...], terminals: [...], tasks: [...], browsers: [...], sessions: [...], transfers: [ { transfer_id, session_id, direction, status, path, size, next_offset, started_at_ms } ], desktop_lock: { held, session_id?, request_id?, op?, since_ms? } }`
+  - `terminals` 是侧栏 ConPTY 终端资源；直接执行的 `shell.*` 命令只在 `shells` 中，不混入
+    `terminals`。
   （传输只列元数据，不包含文件内容）
 - `node.cancel` — `{ request_id }` → `{ cancelled }`
   （只取消支持取消的操作；shell 命令通过 `shell.signal` / `shell.close` 停止）
-- `node.release` — `{ scope: "all"|"shell"|"browser"|"fs"|"desktop", id? }` → `{ released: { shells, tabs, tasks, transfers } }`
+- `node.release` — `{ scope: "all"|"shell"|"terminal"|"browser"|"fs"|"desktop", id? }` →
+  `{ released: { shells, terminals, tabs, tasks, transfers } }`
+  - `scope: "terminal"` 加 `id` 关闭一个指定终端；无 `id` 关闭该 DSH 会话的全部侧栏终端。
   （`fs`/`all` 会取消当前会话未完成的传输并删除未发布临时文件）
 - 节点退出通知是 **notify**，不是 request：断开前节点发送
   `{ "v":1, "type":"notify", "kind":"going_offline", "reason":"user_exit"|"suspend"|"unpair" }`。
@@ -594,13 +699,13 @@ Host：校验配对码（单次使用），签发 node_id + token，保存哈希
 | `remote_node_list` | 列出已注册节点及其在线/运行/能力/活动状态 |
 | `remote_node_status` | 单个节点的连接、执行池、锁、桥接和托盘状态 |
 | `remote_node_admin` | `pair_begin`（生成一次性配对码）、`rename`、`delete`（删除设备与凭据，不保留归档） |
-| `remote_shell` | 在持久 cmd.exe shell 上执行 `open`、`exec`、`read`、`result`、`write`、`signal`、`list`、`close` |
+| `remote_shell` | 在节点当前终端方言（默认 Windows PowerShell 5.1，可选 cmd）的持久 shell 上执行 `open`、`exec`、`read`、`result`、`write`、`signal`、`list`、`close` |
 | `remote_fs` | `read`、`write`、`list`、`stat`、`mkdir`、`move`、`delete`、`search` |
 | `remote_file_transfer` | `push`、`pull`、`status`、`cancel`；在 DSH 本地路径与节点绝对路径之间传输单个普通文件 |
 | `remote_browser` | 通过节点的 Chrome 扩展桥执行 `status`、`ensure`、`tabs`、`open`、`close`、`navigate`、`snapshot`、`click`、`type`、`key`、`eval`、`screenshot`、`wait` |
 | `remote_desktop_screenshot` | 以图片附件形式返回桌面截图 |
 | `remote_desktop` | `click`、`move`、`type`、`key`、`scroll`、`windows`、`focus`、`state` |
-| `remote_node_resources` | 查看活跃 shell/任务/标签页、传输与桌面锁 |
+| `remote_node_resources` | 查看活跃 shell、侧栏终端、任务、标签页、传输与桌面锁 |
 | `remote_node_release` | 关闭节点上的单个资源或全部资源；`fs` scope 同时取消该会话的未完成传输 |
 
 结果约定：每个工具都返回一个 JSON 对象，至少包含 `node_id`，以及 op 结果或 `error`
@@ -615,3 +720,9 @@ Host：校验配对码（单次使用），签发 node_id + token，保存哈希
 - 文件传输通过节点 capability `file_transfer` 协商。旧节点没有该能力时，Host 在发送
   `fs.transfer.*` 前返回清晰错误；不会把 `unknown_op` 当作传输失败重试。
 - 节点上报 `app` 版本；当节点需要升级时，Host 会在 `hello_ok` 中返回 `min_app`。
+- 终端 profile 通过 `terminal.profiles.v1` 协商，并由节点 app 版本（最低 1.2.0）与
+  `features` 双重确认。侧栏终端通过 `terminal.sidebar.v1` 协商（最低节点 1.3.0、最低
+  Host 1.5.0）。Host 在节点列表/状态中显示 `supported_features` 与
+  `unsupported_features`；低于最低版本或未知方言时拒绝打开新 shell，旧节点的 cmd 能力
+  仍可用。Host 在 `hello_ok.features` 中声明支持；节点在旧 Host 上回退 cmd 并上报
+  `degraded: "host_unsupported"`。

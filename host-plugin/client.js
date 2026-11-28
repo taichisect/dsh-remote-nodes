@@ -74,6 +74,9 @@ window.__ModuleLoader__.load({
       'ref.description': '{status} · #{id}',
       'device.os': '系统',
       'device.app': '版本',
+      'device.terminal': '终端',
+      'device.nodeOutdated': '节点版本过低，终端功能不可用；请升级 Windows 节点',
+      'device.nodeFeatureMissing': '需要升级节点：{features}',
       'pair.title': '添加设备',
       'pair.stepInstall': '在目标 Windows 电脑安装并启动 DSH Remote Node',
       'pair.stepUrl': '托盘图标右键 → 设置，确认服务器地址',
@@ -105,6 +108,19 @@ window.__ModuleLoader__.load({
       'dock.empty': '当前没有在线节点',
       'dock.manage': '管理远程节点',
       'dock.lastActivity': '最近活动 {time}',
+      'terminal.tabTitle': '远程终端',
+      'terminal.guideTitle': '远程终端',
+      'terminal.guideDesc': '打开远端 Windows 节点的独立多窗口终端',
+      'terminal.chooseNode': '节点',
+      'terminal.loading': '正在加载终端…',
+      'terminal.connecting': '正在连接…',
+      'terminal.error': '终端错误',
+      'terminal.exited': '进程已退出',
+      'terminal.noSession': '当前没有选中的会话',
+      'terminal.disconnected': '连接已断开',
+      'terminal.noNodes': '没有可用的节点；需要节点应用 1.3.0+ 和 Host 1.5.0+。',
+      'terminal.nodeNeedsUpdate': '该节点需要升级到 1.3.0 才能使用侧栏终端。',
+      'terminal.title': '终端',
       'activity.running': '任务运行中',
       'activity.runningCount': '任务运行中 · {count}',
       'activity.desktopBusy': '桌面接管中',
@@ -152,6 +168,9 @@ window.__ModuleLoader__.load({
       'ref.description': '{status} · #{id}',
       'device.os': 'OS',
       'device.app': 'Version',
+      'device.terminal': 'Terminal',
+      'device.nodeOutdated': 'Node version is too old; terminal features are unavailable. Update the Windows node.',
+      'device.nodeFeatureMissing': 'Node update needed: {features}',
       'pair.title': 'Add device',
       'pair.stepInstall': 'Install and start DSH Remote Node on the target Windows computer',
       'pair.stepUrl': 'Right-click the tray icon → Settings, confirm the server address',
@@ -183,6 +202,19 @@ window.__ModuleLoader__.load({
       'dock.empty': 'No nodes are online right now',
       'dock.manage': 'Manage remote nodes',
       'dock.lastActivity': 'Last activity {time}',
+      'terminal.tabTitle': 'Remote terminal',
+      'terminal.guideTitle': 'Remote terminal',
+      'terminal.guideDesc': 'Open an independent multi-window terminal on a remote Windows node',
+      'terminal.chooseNode': 'Node',
+      'terminal.loading': 'Loading terminal…',
+      'terminal.connecting': 'Connecting…',
+      'terminal.error': 'Terminal error',
+      'terminal.exited': 'Process exited',
+      'terminal.noSession': 'No active session',
+      'terminal.disconnected': 'Disconnected',
+      'terminal.noNodes': 'No usable nodes; node app 1.3.0+ and Host 1.5.0+ are required.',
+      'terminal.nodeNeedsUpdate': 'This node must be upgraded to 1.3.0 before the sidebar terminal works.',
+      'terminal.title': 'Terminal',
       'activity.running': 'Running a task',
       'activity.runningCount': 'Running · {count}',
       'activity.desktopBusy': 'Desktop in use',
@@ -300,6 +332,35 @@ window.__ModuleLoader__.load({
 .drn-pop-link:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2))}
 .drn-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media (max-width:640px){.drn-head{flex-direction:column;align-items:stretch}.drn-row{flex-wrap:wrap}.drn-row-actions{margin-left:48px}}
+.drn-term-root{display:flex;flex-direction:column;height:100%;min-height:0;background:#111317;color:#d6d8dc}
+.drn-term-body{position:relative;flex:1;min-height:0;display:flex}
+.drn-term-guide{position:relative;box-sizing:border-box;display:flex;align-items:center;gap:14px;width:100%;min-height:56px;padding:14px 20px;overflow:visible;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-xl);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}
+@media (hover:hover){.drn-term-guide:hover{background:var(--dsw-alias-interactive-bg-hover)}}
+.drn-term-guide-main{position:absolute;inset:0;z-index:1;width:100%;height:100%;padding:0;border:0;border-radius:0;background:transparent;cursor:pointer}
+.drn-term-guide-main:disabled{cursor:default}
+.drn-term-guide-main:focus-visible{outline-offset:-2px}
+.drn-term-guide-icon{position:relative;z-index:2;display:flex;flex:none;align-items:center;justify-content:center;width:26px;height:26px;color:var(--dsw-alias-label-secondary);pointer-events:none}
+.drn-term-guide-text{position:relative;z-index:2;display:flex;flex:1;flex-direction:column;gap:3px;min-width:0;pointer-events:none}
+.drn-term-guide-title-row{display:flex;align-items:center;gap:6px;min-width:0}
+.drn-term-guide-title{overflow:hidden;flex:0 1 auto;min-width:0;color:var(--dsw-alias-label-primary);font-size:14px;line-height:1.4;white-space:nowrap;text-overflow:ellipsis}
+.drn-term-guide-desc{overflow:hidden;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:1.4;white-space:nowrap;text-overflow:ellipsis}
+.drn-term-guide-trigger{position:relative;z-index:4;display:inline-flex;align-items:center;gap:3px;max-width:140px;height:20px;padding:0 4px;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;line-height:1;cursor:pointer;pointer-events:auto}
+.drn-term-guide-trigger:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}
+.drn-term-guide-node-name{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.drn-term-guide-chevron{font-size:10px;line-height:1}
+.drn-term-guide-menu{position:absolute;z-index:5;right:16px;top:calc(100% + 6px);min-width:190px;max-height:260px;overflow-y:auto;padding:4px;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-layer-2);box-shadow:0 8px 24px #0006}
+.drn-term-guide-menu-item{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:28px;padding:4px 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:1.4;text-align:left;cursor:pointer}
+.drn-term-guide-menu-item:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.drn-term-guide-menu-item:disabled{color:var(--dsw-alias-label-tertiary);cursor:default}
+.drn-term-guide-menu-label{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.drn-term-guide-menu-state{color:var(--dsw-alias-link);font-size:11px}
+.drn-term-guide-menu-note{color:var(--dsw-alias-label-tertiary);font-size:10px}
+.drn-term-guide-menu-empty{padding:8px;color:var(--dsw-alias-label-tertiary);font-size:12px}
+.drn-term-stage{flex:1;min-height:0;padding:3px;overflow:hidden}
+.drn-term-stage .xterm{height:100%}
+.drn-term-stage .xterm-viewport{background:#111317!important}
+.drn-term-overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:14px;background:#111317e6;font-size:12px;color:#aeb3bc;overflow:auto}
+.drn-term-overlay p{margin:0}
 `
 
     // --------------------------------------------------------------- helpers
@@ -369,6 +430,31 @@ window.__ModuleLoader__.load({
       if (node.revoked === true) return { key: 'revoked', text: t('status.revoked') }
       if (node.online === true) return { key: 'online', text: t('status.online') }
       return { key: 'offline', text: t('status.offline') }
+    }
+
+    /** Short terminal label for a node row, or an empty string. */
+    function terminalText(node) {
+      const terminal = node?.terminal
+      if (terminal === null || typeof terminal !== 'object' || typeof terminal.type !== 'string') return ''
+      const version = typeof terminal.version === 'string' && terminal.version.length > 0
+        ? ` ${terminal.version}`
+        : ''
+      return `${terminal.type}${version}`
+    }
+
+    /** Upgrade warning for a node below the terminal feature floor, or null. */
+    function compatibilityWarning(t, node) {
+      const compatibility = node?.compatibility
+      if (compatibility === null || typeof compatibility !== 'object') return null
+      if (compatibility.supported === false) return t('device.nodeOutdated')
+      const unsupported = Array.isArray(compatibility.unsupported_features)
+        ? compatibility.unsupported_features
+          .filter(entry => entry?.reason !== 'host_feature_unavailable')
+          .map(entry => entry?.feature)
+          .filter(feature => typeof feature === 'string' && feature.length > 0)
+        : []
+      if (unsupported.length === 0) return null
+      return t('device.nodeFeatureMissing', { features: unsupported.join(', ') })
     }
 
     /** One node row from a state snapshot, if the row still exists. */
@@ -853,7 +939,8 @@ window.__ModuleLoader__.load({
 
       const rows = (data?.nodes ?? []).map(node => {
         const status = nodeStatus(t, node)
-        const meta = [node.os, node.app].filter(value => typeof value === 'string' && value.length > 0).join(' · ')
+        const meta = [node.os, node.app, terminalText(node)].filter(value => typeof value === 'string' && value.length > 0).join(' · ')
+        const warning = compatibilityWarning(t, node)
         let detail
         if (status.key === 'online') {
           detail = node.connected_at_ms
@@ -873,7 +960,10 @@ window.__ModuleLoader__.load({
             h('div', { className: 'drn-row-meta' }, detail),
             h('div', { className: 'drn-row-meta' },
               meta.length > 0 ? meta : t('unknown'),
-              h('span', { className: 'drn-row-id', style: { marginLeft: 10 } }, node.node_id))),
+              h('span', { className: 'drn-row-id', style: { marginLeft: 10 } }, node.node_id)),
+            warning === null
+              ? null
+              : h('div', { className: 'drn-row-meta', style: { color: 'var(--dsw-alias-label-warning, #b45309)' } }, warning)),
           h('div', { className: 'drn-row-actions' },
             node.revoked === true ? h(Tag, { tone: 'error' }, t('status.revoked')) : null,
             node.revoked === true
@@ -1300,13 +1390,17 @@ window.__ModuleLoader__.load({
       if (!visible) return null
 
       const rows = online.map(node => {
-        const meta = [node.os, node.app].filter(value => typeof value === 'string' && value.length > 0).join(' · ')
+        const meta = [node.os, node.app, terminalText(node)].filter(value => typeof value === 'string' && value.length > 0).join(' · ')
+        const warning = compatibilityWarning(t, node)
         const tags = activityTags(t, node)
         return h('div', { className: 'drn-pop-row', key: node.node_id },
           h('span', { className: 'drn-pop-icon' }, h(IconMonitor, { size: 15 })),
           h('div', { className: 'drn-pop-main' },
             h('div', { className: 'drn-pop-name', title: node.name }, node.name ?? node.node_id),
             meta.length > 0 ? h('div', { className: 'drn-pop-meta' }, meta) : null,
+            warning === null
+              ? null
+              : h('div', { className: 'drn-pop-meta', style: { color: 'var(--dsw-alias-label-warning, #b45309)' } }, warning),
             h('div', { className: 'drn-pop-tags' },
               tags.map(tag => h(Tag, { key: tag.label, tone: tag.tone }, tag.label))),
             h('div', { className: 'drn-pop-meta' },
@@ -1360,6 +1454,452 @@ window.__ModuleLoader__.load({
             h(IconMonitor, { size: 13, strokeWidth: 1.5 }),
             h('span', null, t('dock.count', { count: online.length })))),
         popover)
+    }
+
+
+    // ------------------------------------------------------- sidebar terminal
+
+    const TERMINAL_TAB_ID = 'dsh-remote-nodes-terminal'
+    const TERMINAL_TAB_KIND = 'remote-nodes-terminal'
+    let xtermAssetsPromise = null
+
+    function loadClientScript(src) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script')
+        script.src = src
+        script.async = true
+        script.onload = () => resolve()
+        script.onerror = () => reject(new Error(`failed to load ${src}`))
+        document.head.appendChild(script)
+      })
+    }
+
+    function loadClientStyle(href) {
+      return new Promise((resolve, reject) => {
+        const link = document.createElement('link')
+        link.rel = 'stylesheet'
+        link.href = href
+        link.onload = () => resolve()
+        link.onerror = () => reject(new Error(`failed to load ${href}`))
+        document.head.appendChild(link)
+      })
+    }
+
+    /** Load the vendored xterm UMD assets once per page. */
+    function loadXtermAssets() {
+      if (xtermAssetsPromise !== null) return xtermAssetsPromise
+      xtermAssetsPromise = (async () => {
+        await Promise.all([
+          loadClientStyle('/remote-nodes-admin/assets/xterm.css'),
+          loadClientScript('/remote-nodes-admin/assets/xterm.js'),
+        ])
+        await loadClientScript('/remote-nodes-admin/assets/addon-fit.js')
+        if (typeof window.Terminal !== 'function') throw new Error('xterm did not expose Terminal')
+        const module = window.FitAddon
+        if (module === undefined || typeof module.FitAddon !== 'function') throw new Error('xterm addon-fit did not expose FitAddon')
+      })().catch(error => {
+        xtermAssetsPromise = null
+        throw error
+      })
+      return xtermAssetsPromise
+    }
+
+    function bytesToBase64(bytes) {
+      let binary = ''
+      const chunk = 0x8000
+      for (let index = 0; index < bytes.length; index += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(index, index + chunk))
+      }
+      return btoa(binary)
+    }
+
+    function base64ToBytes(value) {
+      const binary = atob(value)
+      const bytes = new Uint8Array(binary.length)
+      for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+      return bytes
+    }
+
+    // The node selector belongs to the right-sidebar guide card (the start
+    // page), not to the terminal tab chrome. This map remembers the choice per
+    // DSH session so the next card click keeps the same node.
+    const guideNodeSelections = new Map()
+
+    function getGuideNode(sessionId) {
+      return guideNodeSelections.get(sessionId) ?? ''
+    }
+
+    function setGuideNode(sessionId, nodeId) {
+      if (sessionId.length > 0) guideNodeSelections.set(sessionId, nodeId)
+    }
+
+    /** Online nodes in registry order; `ready` means the sidebar terminal capability exists. */
+    async function loadOnlineNodes() {
+      const response = await fetch('/remote-nodes-admin/state', {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const state = await response.json()
+      if (!Array.isArray(state.nodes)) return []
+      return state.nodes
+        .filter(node => node?.online === true)
+        .map(node => ({
+          id: String(node.node_id ?? ''),
+          name: String(node.name ?? node.node_id ?? ''),
+          ready: Array.isArray(node.compatibility?.supported_features)
+            && node.compatibility.supported_features.includes('terminal.sidebar.v1'),
+        }))
+        .filter(node => node.id.length > 0)
+    }
+
+    /**
+     * The "远程终端" card on the right-sidebar start page.
+     * The card click opens a terminal with the remembered/default online node;
+     * the select beside it lists online nodes and opens the chosen one.
+     */
+    /** A small terminal glyph matching the native guide card's icon slot. */
+    function RemoteTerminalGlyph() {
+      return h('svg', { viewBox: '0 0 28 28', width: 26, height: 26, 'aria-hidden': 'true' },
+        h('rect', { x: 3.5, y: 5.5, width: 21, height: 17, rx: 3, fill: 'none', stroke: 'currentColor', strokeWidth: 1.4 }),
+        h('path', {
+          d: 'm8.5 10.5 4 4-4 4M15 18.5h4.5',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        }),
+      )
+    }
+
+    /**
+     * The "远程终端" card on the right-sidebar start page.
+     * It uses the native guide capsule's structure and DSH design tokens: a
+     * full-card main button, a 26px glyph slot, title/description, and a
+     * chevron menu for online nodes. There is no separate toolbar.
+     */
+    function RemoteTerminalGuide(props) {
+      const { title, description, kind, useTabInfo, t, sessionId } = props
+      const tr = typeof t === 'function' ? t : key => key
+      const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
+      const sid = String(sessionId ?? '')
+      const rootRef = useRef(null)
+      const [nodes, setNodes] = useState([])
+      const [selected, setSelected] = useState(() => getGuideNode(sid))
+      const [open, setOpen] = useState(false)
+      const [error, setError] = useState('')
+
+      useEffect(() => {
+        let cancelled = false
+        loadOnlineNodes()
+          .then(list => {
+            if (cancelled) return
+            setNodes(list)
+            const stored = getGuideNode(sid)
+            const chosen = list.find(node => node.id === stored && node.ready)
+              ?? list.find(node => node.ready)
+            if (chosen !== undefined) {
+              setGuideNode(sid, chosen.id)
+              setSelected(chosen.id)
+            }
+          })
+          .catch(cause => {
+            if (!cancelled) setError(String(cause?.message ?? cause))
+          })
+        return () => { cancelled = true }
+      }, [sid])
+
+      useEffect(() => {
+        if (!open) return undefined
+        const onPointerDown = event => {
+          if (rootRef.current !== null && !rootRef.current.contains(event.target)) setOpen(false)
+        }
+        document.addEventListener('pointerdown', onPointerDown)
+        return () => document.removeEventListener('pointerdown', onPointerDown)
+      }, [open])
+
+      const readyNodes = nodes.filter(node => node.ready)
+      const selectedNode = nodes.find(node => node.id === selected && node.ready) ?? null
+
+      function openNode(nodeId) {
+        if (nodeId.length === 0) return
+        const openTab = tabInfo?.tab?.actions?.openTab
+        if (typeof openTab !== 'function') return
+        setGuideNode(sid, nodeId)
+        setSelected(nodeId)
+        setOpen(false)
+        openTab(TERMINAL_TAB_KIND, { replaceTab: true, params: { nodeId } })
+      }
+
+      function openDefault() {
+        const chosen = selectedNode ?? readyNodes[0]
+        if (chosen !== undefined) openNode(chosen.id)
+      }
+
+      const menu = open
+        ? h('div', { className: 'drn-term-guide-menu', role: 'menu' },
+          nodes.length === 0
+            ? h('div', { className: 'drn-term-guide-menu-empty' }, error.length > 0 ? tr('terminal.noNodes') : tr('terminal.loading'))
+            : nodes.map(node => h('button', {
+              key: node.id,
+              type: 'button',
+              role: 'menuitem',
+              className: 'drn-term-guide-menu-item',
+              disabled: !node.ready,
+              onClick: () => { if (node.ready) openNode(node.id) },
+            },
+              h('span', { className: 'drn-term-guide-menu-label' }, node.name),
+              node.ready
+                ? h('span', { className: 'drn-term-guide-menu-state' }, selected === node.id ? '✓' : '')
+                : h('span', { className: 'drn-term-guide-menu-note' }, '1.3.0+'),
+            )),
+        )
+        : null
+
+      return h('div', { className: 'drn-term-guide', ref: rootRef, 'data-sidebar-right-guide-entry': kind },
+        h('button', {
+          type: 'button',
+          className: 'drn-term-guide-main',
+          disabled: readyNodes.length === 0,
+          'aria-label': String(description ?? title ?? tr('terminal.guideTitle')),
+          onClick: openDefault,
+        }),
+        h('span', { className: 'drn-term-guide-icon', 'aria-hidden': 'true' }, h(RemoteTerminalGlyph)),
+        h('span', { className: 'drn-term-guide-text' },
+          h('span', { className: 'drn-term-guide-title-row' },
+            h('span', { className: 'drn-term-guide-title' }, String(title ?? tr('terminal.guideTitle'))),
+            h('button', {
+              type: 'button',
+              className: 'drn-term-guide-trigger',
+              'aria-label': tr('terminal.chooseNode'),
+              'aria-haspopup': 'menu',
+              'aria-expanded': open,
+              onPointerDown: event => event.stopPropagation(),
+              onClick: event => {
+                event.stopPropagation()
+                setOpen(value => !value)
+              },
+            },
+              h('span', { className: 'drn-term-guide-node-name' },
+                selectedNode === null ? tr('terminal.chooseNode') : selectedNode.name),
+              h('span', { className: 'drn-term-guide-chevron' }, '▾'),
+            ),
+          ),
+          description !== undefined
+            ? h('span', { className: 'drn-term-guide-desc' }, String(description))
+            : null,
+        ),
+        menu,
+      )
+    }
+    /**
+     * One independent right-sidebar terminal tab.
+     * Entering the tab selects the remembered online node, or the first usable
+     * online node, and connects immediately. There is deliberately no in-body
+     * toolbar: new/fullscreen/close are the DSH sidebar's own controls.
+     */
+    function RemoteTerminalTab(props) {
+      const { sessionId, t, useTabInfo } = props
+      const tr = typeof t === 'function' ? t : key => key
+      const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null
+      const tabId = String(tabInfo?.tab?.id ?? '')
+      const tabParams = tabInfo?.tab?.navigation?.getSnapshot?.()?.params
+      const requestedNode = typeof tabParams?.nodeId === 'string' ? tabParams.nodeId : ''
+      const [phase, setPhase] = useState('loading')
+      const [error, setError] = useState('')
+      const [nodesError, setNodesError] = useState('')
+      const stageRef = useRef(null)
+      const termRef = useRef(null)
+      const fitRef = useRef(null)
+      const wsRef = useRef(null)
+      const terminalIdRef = useRef('')
+      const disposedRef = useRef(false)
+      const cleanupRef = useRef(null)
+      const generationRef = useRef(0)
+      const closingRef = useRef(false)
+      const connectRef = useRef(null)
+
+      useEffect(() => {
+        const stage = stageRef.current
+        if (stage === null || typeof ResizeObserver !== 'function') return undefined
+        const observer = new ResizeObserver(() => {
+          try { if (fitRef.current !== null) fitRef.current.fit() } catch { /* hidden or disposed */ }
+        })
+        observer.observe(stage)
+        return () => observer.disconnect()
+      }, [])
+
+      useEffect(() => () => {
+        disposedRef.current = true
+        generationRef.current += 1
+        if (cleanupRef.current !== null) {
+          cleanupRef.current()
+          cleanupRef.current = null
+        }
+      }, [])
+
+      useEffect(() => {
+        let cancelled = false
+        loadOnlineNodes()
+          .then(list => {
+            if (cancelled || disposedRef.current) return
+            const chosen = list.find(node => node.id === requestedNode && node.ready)
+              ?? list.find(node => node.ready)
+            if (chosen === undefined) {
+              setPhase('noNodes')
+              setNodesError(list.length === 0 ? '' : tr('terminal.nodeNeedsUpdate'))
+              return
+            }
+            void connectRef.current?.(chosen.id)
+          })
+          .catch(cause => {
+            if (cancelled || disposedRef.current) return
+            setError(String(cause?.message ?? cause))
+            setPhase('error')
+          })
+        return () => { cancelled = true }
+      }, [tabId, requestedNode])
+
+      async function connectTo(nodeId) {
+        if (disposedRef.current || nodeId.length === 0) return
+        if (!sessionId) {
+          setError(tr('terminal.noSession'))
+          setPhase('error')
+          return
+        }
+        const generation = generationRef.current + 1
+        generationRef.current = generation
+        closingRef.current = false
+        setError('')
+        setPhase('loading')
+        if (cleanupRef.current !== null) {
+          cleanupRef.current()
+          cleanupRef.current = null
+        }
+        try {
+          await loadXtermAssets()
+          if (disposedRef.current || generation !== generationRef.current) return
+          const stage = stageRef.current
+          if (stage === null) throw new Error('terminal container is not ready')
+          while (stage.firstChild) stage.removeChild(stage.firstChild)
+          const TerminalCtor = window.Terminal
+          const FitCtor = window.FitAddon?.FitAddon
+          const term = new TerminalCtor({
+            cursorBlink: true,
+            fontFamily: 'Consolas, "Cascadia Mono", "Courier New", monospace',
+            fontSize: 13,
+            lineHeight: 1.15,
+            scrollback: 5000,
+            theme: {
+              background: '#111317',
+              foreground: '#d6d8dc',
+              cursor: '#d6d8dc',
+              selectionBackground: '#3a4250',
+            },
+          })
+          const fit = new FitCtor()
+          term.loadAddon(fit)
+          term.open(stage)
+          try { fit.fit() } catch { /* container may be hidden */ }
+          termRef.current = term
+          fitRef.current = fit
+          const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/remote-nodes-admin/terminal`
+          const ws = new WebSocket(url)
+          wsRef.current = ws
+          const inputSub = term.onData(data => {
+            if (ws.readyState !== 1) return
+            try {
+              ws.send(JSON.stringify({ type: 'input', data_b64: bytesToBase64(new TextEncoder().encode(data)) }))
+            } catch { /* socket closed */ }
+          })
+          const resizeSub = term.onResize(({ cols, rows }) => {
+            if (ws.readyState !== 1 || terminalIdRef.current.length === 0) return
+            try { ws.send(JSON.stringify({ type: 'resize', cols, rows })) } catch { /* socket closed */ }
+          })
+          cleanupRef.current = () => {
+            inputSub.dispose()
+            resizeSub.dispose()
+            if (wsRef.current === ws) wsRef.current = null
+            try { ws.close() } catch { /* already closed */ }
+            if (termRef.current === term) {
+              termRef.current = null
+              term.dispose()
+            }
+            if (fitRef.current === fit) {
+              fitRef.current = null
+              fit.dispose()
+            }
+            terminalIdRef.current = ''
+          }
+          ws.onopen = () => {
+            if (disposedRef.current || generation !== generationRef.current || wsRef.current !== ws) return
+            setPhase('connecting')
+            ws.send(JSON.stringify({
+              type: 'open',
+              node_id: nodeId,
+              session_id: String(sessionId),
+              cols: term.cols,
+              rows: term.rows,
+              title: tr('terminal.title'),
+            }))
+          }
+          ws.onmessage = event => {
+            if (wsRef.current !== ws || generation !== generationRef.current) return
+            let message
+            try { message = JSON.parse(String(event.data)) } catch { return }
+            if (message === null || typeof message !== 'object') return
+            if (message.type === 'ready') {
+              terminalIdRef.current = String(message.terminal_id ?? '')
+              setPhase('ready')
+              try { fit.fit(); term.focus() } catch { /* hidden */ }
+            } else if (message.type === 'output' && typeof message.data_b64 === 'string') {
+              try { term.write(base64ToBytes(message.data_b64)) } catch { /* bad frame */ }
+            } else if (message.type === 'exit') {
+              closingRef.current = true
+              const close = tabInfo?.tab?.actions?.close
+              if (typeof close === 'function') close()
+              else setPhase('exited')
+            } else if (message.type === 'error') {
+              setError(String(message.message ?? message.code ?? 'terminal error'))
+              setPhase('error')
+            }
+          }
+          ws.onclose = () => {
+            if (closingRef.current || wsRef.current !== ws || disposedRef.current) return
+            wsRef.current = null
+            setPhase(current => current === 'exited' || current === 'error' ? current : 'disconnected')
+          }
+          ws.onerror = () => {
+            if (wsRef.current !== ws || disposedRef.current) return
+            setError('WebSocket connection failed')
+            setPhase('error')
+          }
+          try { fit.fit(); term.focus() } catch { /* hidden */ }
+        } catch (cause) {
+          if (disposedRef.current || generation !== generationRef.current) return
+          setError(String(cause?.message ?? cause))
+          setPhase('error')
+        }
+      }
+      connectRef.current = connectTo
+
+      const showOverlay = phase !== 'ready' && phase !== 'exited'
+      const overlayText = phase === 'loading' ? tr('terminal.loading')
+        : phase === 'connecting' ? tr('terminal.connecting')
+        : phase === 'error' ? `${tr('terminal.error')}: ${error}`
+        : phase === 'disconnected' ? tr('terminal.disconnected')
+        : phase === 'noNodes' ? (nodesError.length > 0 ? nodesError : tr('terminal.noNodes'))
+        : null
+
+      return h('div', { className: 'drn-term-root' },
+        h('div', { className: 'drn-term-body' },
+          h('div', { ref: stageRef, className: 'drn-term-stage' }),
+          showOverlay && h('div', { className: 'drn-term-overlay' },
+            overlayText !== null ? h('p', null, overlayText) : null,
+          ),
+        ),
+      )
     }
 
     // ----------------------------------------------------------------- apply
@@ -1437,6 +1977,49 @@ window.__ModuleLoader__.load({
           },
         }),
       }, NodeStatusPill))
+
+      // Right-sidebar multi-window terminal tabs. The type registry service is
+      // optional so a composition without the sidebar keeps the rest alive.
+      if (typeof ctx.inject === 'function') ctx.inject(['sidebarRightTabs'], rightCtx => {
+        rightCtx.effect(() => rightCtx.sidebarRightTabs.register({
+          id: TERMINAL_TAB_ID,
+          kind: TERMINAL_TAB_KIND,
+          multiple: true,
+          keepMounted: true,
+          priority: 'extension',
+          title: () => t('terminal.tabTitle'),
+          guide: [{
+            id: 'new',
+            order: 30,
+            title: () => t('terminal.guideTitle'),
+            description: () => t('terminal.guideDesc'),
+          }],
+        }), 'remote-nodes: terminal tab type')
+      })
+
+      // Slot registrations live at the plugin root, like the native terminal
+      // plugin. Nesting them inside the dynamic sidebarRightTabs injection could
+      // dispose the tab type together with a rejected guide registration.
+      ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+        name: 'sidebar.right.pane.tab',
+        key: TERMINAL_TAB_ID,
+        locale: NS,
+        inject: sessionId => ({ sessionId }),
+      }, RemoteTerminalTab)), 'remote-nodes: terminal tab body')
+
+      ctx.effect(() => {
+        try {
+          return ctx.slots.inject('sidebar.right.tab.guide.entry', () => ctx.slots.register({
+            name: 'sidebar.right.tab.guide.entry',
+            key: TERMINAL_TAB_ID,
+            locale: NS,
+            inject: sessionId => ({ sessionId }),
+          }, RemoteTerminalGuide))
+        } catch (error) {
+          console.error?.('remote-nodes: terminal guide entry registration failed', error)
+          return () => {}
+        }
+      }, 'remote-nodes: terminal guide entry')
     }
 
     // Locale dictionaries and the pure helpers stay reachable for the bundle's
@@ -1462,6 +2045,7 @@ window.__ModuleLoader__.load({
         channelUrl,
         createConsoleStore,
         createNodeSource,
+        loadOnlineNodes,
       },
     }
   },

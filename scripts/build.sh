@@ -45,7 +45,7 @@ build_plugin() {
   rm -rf "$OUT/dsh-remote-nodes-plugin"
   mkdir -p "$OUT/dsh-remote-nodes-plugin"
   cp -r "$src/package.json" "$src/cordis.patch.yml" "$src/index.js" "$src/client.js" \
-    "$src/README.md" "$src/lib" "$src/locale" "$src/docs" "$src/icon.svg" \
+    "$src/README.md" "$src/lib" "$src/skills" "$src/locale" "$src/docs" "$src/icon.svg" \
     "$OUT/dsh-remote-nodes-plugin/"
   ( cd "$OUT" && rm -f dsh-remote-nodes-plugin.zip && python3 - <<'PY'
 import os

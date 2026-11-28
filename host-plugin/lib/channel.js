@@ -151,6 +151,8 @@ export class ChannelServer {
     this.preAuth = new Set()
     /** @type {Map<string, object>} request_id -> pending entry */
     this.pending = new Map()
+    /** @type {Map<string, {onOutput?: Function, onExit?: Function}>} node\0terminal -> browser bridge handlers */
+    this.terminalSubscriptions = new Map()
     /** @type {Map<string, number>} nodeId -> pending count */
     this.nodePending = new Map()
     /** @type {Map<string, number>} dsh_session_id -> pending count */
@@ -257,6 +259,9 @@ export class ChannelServer {
             appVersion: hello.app,
             capabilities: hello.capabilities,
             nodeRunId: hello.nodeRunId,
+            terminal: hello.terminal,
+            terminals: hello.terminals,
+            features: hello.features,
           })
           nodeId = created.nodeId
           token = created.token
@@ -439,7 +444,8 @@ export class ChannelServer {
       return
     }
     const notify = validated.notify
-    if (connection.hello) {
+    const terminalNotification = notify.kind === 'terminal_output' || notify.kind === 'terminal_exit'
+    if (connection.hello && !terminalNotification) {
       connection.hello = {
         ...connection.hello,
         ...(notify.state ? { state: notify.state } : {}),
@@ -447,9 +453,17 @@ export class ChannelServer {
         running: notify.running,
         desktopBusy: notify.desktopBusy,
         browser: notify.browser ?? connection.hello.browser,
+        ...(notify.terminal !== undefined ? { terminal: notify.terminal } : {}),
+        ...(notify.terminals !== undefined ? { terminals: notify.terminals } : {}),
       }
     }
-    if (connection.nodeId) this.registry.markSeen(connection.nodeId)
+    if (connection.nodeId) {
+      this.registry.markSeen(connection.nodeId)
+      if (notify.terminal !== undefined) {
+        this.registry.updateTerminal(connection.nodeId, notify.terminal, notify.terminals)
+      }
+      if (terminalNotification) this._dispatchTerminal(connection.nodeId, notify)
+    }
     if (notify.kind === 'going_offline') {
       this._handleGoingOffline(connection, 'the node app is going offline')
       return
@@ -462,6 +476,50 @@ export class ChannelServer {
         this.dropNode(connection.nodeId, 'pairing_revoked')
         await this.registry.deleteNode(connection.nodeId)
       })()
+    }
+  }
+
+  /**
+   * Subscribe one browser terminal bridge to a node terminal's live output.
+   * @param {string} nodeId
+   * @param {string} terminalId
+   * @param {{onOutput?: Function, onExit?: Function}} handlers
+   * @returns {() => void}
+   */
+  subscribeTerminal(nodeId, terminalId, handlers) {
+    const key = `${nodeId}\0${terminalId}`
+    this.terminalSubscriptions.set(key, handlers)
+    return () => {
+      if (this.terminalSubscriptions.get(key) === handlers) this.terminalSubscriptions.delete(key)
+    }
+  }
+
+  _dispatchTerminal(nodeId, notify) {
+    const terminalId = typeof notify.terminalId === 'string' ? notify.terminalId : ''
+    if (terminalId.length === 0) return
+    const handlers = this.terminalSubscriptions.get(`${nodeId}\0${terminalId}`)
+    if (!handlers) return
+    try {
+      if (notify.kind === 'terminal_output') {
+        handlers.onOutput?.({ offset: notify.offset ?? 0, dataB64: notify.dataB64 ?? '' })
+      } else {
+        handlers.onExit?.({ exitCode: notify.exitCode ?? null })
+      }
+    } catch (error) {
+      this.logger.warn?.(`remote-nodes: terminal handler failed: ${error?.message ?? error}`)
+    }
+  }
+
+  _failTerminalSubscriptions(nodeId, code) {
+    const prefix = `${nodeId}\0`
+    for (const [key, handlers] of [...this.terminalSubscriptions]) {
+      if (!key.startsWith(prefix)) continue
+      this.terminalSubscriptions.delete(key)
+      try {
+        handlers.onExit?.({ code })
+      } catch {
+        // bridge teardown must not throw
+      }
     }
   }
 
@@ -506,6 +564,7 @@ export class ChannelServer {
     const current = this.connections.get(nodeId)
     if (current !== connection) return
     this.connections.delete(nodeId)
+    this._failTerminalSubscriptions(nodeId, 'connection_lost')
     if (this.disposed) return
     this.registry.markSeen(nodeId)
     const retained = [...this.pending.values()].filter(entry => entry.nodeId === nodeId && !entry.settled)
@@ -720,6 +779,9 @@ export class ChannelServer {
         app: null,
         os: null,
         capabilities: null,
+        terminal: null,
+        terminals: [],
+        features: [],
         connected_at_ms: null,
         last_activity_ms: null,
         channel_heartbeat_ms: this.heartbeatMs,
@@ -739,6 +801,9 @@ export class ChannelServer {
       app: hello?.app ?? null,
       os: hello?.os ?? null,
       capabilities: hello?.capabilities ?? [],
+      terminal: hello?.terminal ?? null,
+      terminals: hello?.terminals ?? [],
+      features: hello?.features ?? [],
       connected_at_ms: connection.connectedAt,
       last_activity_ms: connection.lastActivityAt,
       channel_heartbeat_ms: this.heartbeatMs,
@@ -802,6 +867,9 @@ export class ChannelServer {
   dispose() {
     if (this.disposed) return { pending: 0 }
     this.disposed = true
+    for (const nodeId of [...new Set([...this.terminalSubscriptions.keys()].map(key => key.split('\0', 1)[0]))]) {
+      this._failTerminalSubscriptions(nodeId, 'host_reloading')
+    }
     const pending = this.pending.size
     for (const entry of [...this.pending.values()]) {
       this._settleReject(entry, new ChannelError('host_reloading', 'the remote-nodes host plugin was reloaded before the request completed'))

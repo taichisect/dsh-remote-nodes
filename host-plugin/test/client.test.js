@@ -84,7 +84,7 @@ const plugin = captured.factory(id => (id === 'react' ? ReactStub : reactDomStub
  * callback runs only while every requested service exists. `inputTriggers` is
  * absent unless requested, exactly like a page that predates that service.
  */
-function createClientContext({ withInputTriggers = true } = {}) {
+function createClientContext({ withInputTriggers = true, withSidebarRightTabs = false } = {}) {
   const localeRegistrations = []
   const slotRegistrations = []
   const effects = []
@@ -133,6 +133,16 @@ function createClientContext({ withInputTriggers = true } = {}) {
         }
       },
     }
+  }
+  if (withSidebarRightTabs) {
+    const rightTabTypes = []
+    ctx.sidebarRightTabs = {
+      register(options) {
+        rightTabTypes.push(options)
+        return () => {}
+      },
+    }
+    ctx.rightTabTypes = rightTabTypes
   }
   ctx.inject = (deps, callback) => {
     if (typeof callback !== 'function' || deps.some(dependency => ctx[dependency] === undefined)) return undefined
@@ -233,7 +243,7 @@ test('locale dictionaries cover both baseline locales with the same keys', () =>
 test('apply registers the sidebar entry, the main page and the composer pill', () => {
   const harness = activate()
   const byName = new Map(harness.slotRegistrations.map(entry => [entry.options.name, entry]))
-  assert.deepEqual([...byName.keys()].sort(), ['conversation.composer.dock', 'main', 'sidebar.panellist'])
+  assert.deepEqual([...byName.keys()].sort(), ['conversation.composer.dock', 'main', 'sidebar.panellist', 'sidebar.right.pane.tab', 'sidebar.right.tab.guide.entry'])
 
   const sidebar = byName.get('sidebar.panellist').options
   assert.equal(sidebar.id, 'remote-nodes')
@@ -432,13 +442,15 @@ test('apply still provides the panel and dock without the optional inputTriggers
   assert.deepEqual(harness.inputSources, [])
   assert.deepEqual(
     harness.slotRegistrations.map(entry => entry.options.name).sort(),
-    ['conversation.composer.dock', 'main', 'sidebar.panellist'],
+    ['conversation.composer.dock', 'main', 'sidebar.panellist', 'sidebar.right.pane.tab', 'sidebar.right.tab.guide.entry'],
   )
-  // locale + stylesheet + console store; no @ source effect was created.
+  // locale + stylesheet + console store + terminal slots; no @ source effect was created.
   assert.deepEqual(harness.effects.map(effect => effect.label), [
     'remote-nodes: locale dictionaries',
     'remote-nodes: stylesheet',
     'remote-nodes: console store',
+    'remote-nodes: terminal tab body',
+    'remote-nodes: terminal guide entry',
   ])
   assert.equal(typeof storeOf(harness).refresh, 'function')
   unload(harness)
@@ -591,4 +603,25 @@ test('codec emits the same canonical mention for clipboard and model projections
   } finally {
     unload(harness)
   }
+})
+
+
+test('client: right-sidebar terminal tab type and body register when services exist', () => {
+  const harness = createClientContext({ withSidebarRightTabs: true })
+  plugin.apply(harness.ctx)
+  const tab = harness.ctx.rightTabTypes.find(entry => entry.kind === 'remote-nodes-terminal')
+  assert.ok(tab)
+  assert.equal(tab.id, 'dsh-remote-nodes-terminal')
+  assert.equal(tab.multiple, true)
+  assert.equal(tab.keepMounted, true)
+  assert.equal(tab.priority, 'extension')
+  assert.equal(typeof tab.title(), 'string')
+  const body = harness.slotRegistrations.find(entry => entry.options.name === 'sidebar.right.pane.tab')
+  assert.ok(body)
+  assert.equal(body.options.key, 'dsh-remote-nodes-terminal')
+  assert.equal(typeof body.component, 'function')
+  const guide = harness.slotRegistrations.find(entry => entry.options.name === 'sidebar.right.tab.guide.entry')
+  assert.ok(guide)
+  assert.equal(guide.options.key, 'dsh-remote-nodes-terminal')
+  assert.equal(typeof guide.component, 'function')
 })

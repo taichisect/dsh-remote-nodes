@@ -12,6 +12,8 @@
  */
 
 import { ChannelError } from './channel.js'
+import { nodeCompatibility } from './compat.js'
+import { legacyTerminal } from './terminal.js'
 
 /** Error raised for DSH-side remote node problems. */
 export class ControllerError extends Error {
@@ -106,15 +108,22 @@ export class RemoteNodesController {
   /** Merge the persisted row with volatile live channel state. */
   _mergeNode(node) {
     const live = this.channel.statusOf(node.node_id)
+    const app = live.online ? live.app : node.app_version || null
+    const features = live.online ? live.features : node.features
+    const terminal = (live.online ? live.terminal : node.terminal) ?? legacyTerminal()
     return {
       node_id: node.node_id,
       name: node.name,
       online: live.online,
       state: live.state,
       node_run_id: live.online ? live.node_run_id : node.last_run_id,
-      app: live.online ? live.app : node.app_version || null,
+      app,
       os: live.online ? live.os : node.platform || null,
       capabilities: live.online && live.capabilities !== null ? live.capabilities : node.capabilities,
+      terminal,
+      terminals: (live.online ? live.terminals : node.terminals) ?? [],
+      features: features ?? [],
+      compatibility: nodeCompatibility({ app_version: app, features }),
       elevated: live.elevated,
       queued: live.queued,
       running: live.running,
