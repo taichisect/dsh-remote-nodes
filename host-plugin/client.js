@@ -311,10 +311,11 @@ window.__ModuleLoader__.load({
 .drn-success-title{font-size:15px;font-weight:600;color:var(--dsw-alias-label-primary);margin:0}
 .drn-success-desc{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}
 .drn-dock-anchor{display:inline-flex;min-width:0;font-size:12px;line-height:20px}
-.drn-pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;line-height:inherit;white-space:nowrap;cursor:pointer}
+.drn-pill{display:inline-flex;align-items:center;gap:6px;box-sizing:border-box;max-width:100%;min-width:0;height:22px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;line-height:inherit;white-space:nowrap;cursor:pointer}
 .drn-pill:hover{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));color:var(--dsw-alias-label-secondary)}
 .drn-pill[aria-expanded='true']{background:var(--dsw-alias-interactive-bg-hover,var(--dsw-alias-bg-layer-2));color:var(--dsw-alias-label-secondary)}
 .drn-pill svg{flex:none}
+.drn-pill-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .drn-popover{position:fixed;-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px);z-index:1150;box-sizing:border-box;display:flex;flex-direction:column;padding:14px 16px;border-radius:12px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-overlay);box-shadow:0 12px 32px rgba(0,0,0,.2);font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);outline:none}
 .drn-pop-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:8px;border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-primary);font-weight:500;font-size:13px}
 .drn-pop-count{font-weight:400;font-size:12px;color:var(--dsw-alias-label-tertiary)}
@@ -1452,7 +1453,7 @@ window.__ModuleLoader__.load({
             onClick: toggle,
           },
             h(IconMonitor, { size: 13, strokeWidth: 1.5 }),
-            h('span', null, t('dock.count', { count: online.length })))),
+            h('span', { className: 'drn-pill-label' }, t('dock.count', { count: online.length })))),
         popover)
     }
 

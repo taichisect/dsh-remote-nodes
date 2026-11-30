@@ -1,6 +1,6 @@
 {
   "name": "dsh-remote-nodes",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "private": true,
   "description": "Remote Windows nodes for DeepSeek Harness: Web management panel, pairing, reverse channel, file transfer, and shell/filesystem/browser/desktop agent tools",
   "type": "module",
